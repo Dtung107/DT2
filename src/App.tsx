@@ -189,6 +189,10 @@ function MainIDEApp() {
     const saved = Number(localStorage.getItem('pydroid_font_size'));
     return Number.isFinite(saved) && saved >= 11 && saved <= 26 ? saved : 14;
   });
+  const [terminalFontSize, setTerminalFontSize] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('pydroid_terminal_font_size'));
+    return Number.isFinite(saved) && saved >= 10 && saved <= 24 ? saved : 13;
+  });
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [highlightLine, setHighlightLine] = useState<number | undefined>(undefined);
   const [pyodideWarmState, setPyodideWarmState] = useState<PyodideWarmState>('idle');
@@ -409,6 +413,10 @@ function MainIDEApp() {
   useEffect(() => {
     safeSetStorage('pydroid_terminal_auto_clear', String(autoClearTerminalOnRun));
   }, [autoClearTerminalOnRun]);
+
+  useEffect(() => {
+    safeSetStorage('pydroid_terminal_font_size', String(terminalFontSize));
+  }, [terminalFontSize]);
 
   useEffect(() => {
     safeSetStorage('pydroid_shortcuts', JSON.stringify(shortcuts));
@@ -1774,6 +1782,7 @@ function MainIDEApp() {
               setSessionInputs([]);
               setIsWaitingInput(false);
             }}
+            onQuickClear={handleQuickClearTerminal}
             onDebugAI={() => handleOpenAIAssistant('debug')}
             activeEngine={engine === 'cpython' ? 'CPython 3.10' : 'Pyodide WASM'}
             onSendInput={handleTerminalInput}
@@ -1785,6 +1794,10 @@ function MainIDEApp() {
             terminalTheme={terminalTheme}
             autoClearOnRun={autoClearTerminalOnRun}
             onToggleAutoClear={() => setAutoClearTerminalOnRun((prev) => !prev)}
+            terminalFontSize={terminalFontSize}
+            onChangeTerminalFontSize={(nextSize) =>
+              setTerminalFontSize(Math.min(24, Math.max(10, nextSize)))
+            }
             isActive={viewMode === 'terminal'}
           />
         </div>
@@ -1817,15 +1830,6 @@ function MainIDEApp() {
         onImportFullBackupFile={handleImportFullBackupFile}
         onRestoreFullBackupFromFolder={handleRestoreFullBackupFromFolder}
         onOpenRamDiagnostics={() => setRamDiagnosticsOpen(true)}
-        onQuickClearTerminal={handleQuickClearTerminal}
-        hasTerminalData={Boolean(
-          executionResult?.stdout ||
-            executionResult?.stderr ||
-            executionResult?.plotImages?.length ||
-            sessionInputs.length ||
-            preloadedStdin ||
-            isWaitingInput
-        )}
         onOptimizeMemory={async () => {
           preservedOutputPrefixRef.current = { stdout: '', stderr: '', plotImages: [] };
           setExecutionResult(null);
