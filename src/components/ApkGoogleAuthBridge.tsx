@@ -10,12 +10,16 @@ import {
 } from 'firebase/auth';
 import { CheckCircle2, AlertTriangle, Copy, ExternalLink, RefreshCw, Smartphone } from 'lucide-react';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { GEMINI_OAUTH_SCOPES } from '../utils/geminiDirect';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 
-// Default GoogleAuthProvider (identity only; Google Drive scopes removed)
+// GoogleAuthProvider includes identity + Gemini AI OAuth scope for user-account AI calls
 const provider = new GoogleAuthProvider();
+for (const scope of GEMINI_OAUTH_SCOPES) {
+  provider.addScope(scope);
+}
 provider.setCustomParameters({ prompt: 'select_account' });
 
 export const ApkGoogleAuthBridge: React.FC = () => {

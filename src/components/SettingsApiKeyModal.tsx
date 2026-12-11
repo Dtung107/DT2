@@ -60,7 +60,7 @@ export const SettingsApiKeyModal: React.FC<SettingsApiKeyModalProps> = ({
       setSuccessMessage(null);
       setShowKey(false);
       setServerUrlInput(getCustomServerUrl());
-      setShowServerBox(isMobileOrApk() && !hasReachablePublicBackendOnApk());
+      setShowServerBox(false);
       setIsTestingServer(false);
     }
   }, [isOpen]);
@@ -103,17 +103,11 @@ export const SettingsApiKeyModal: React.FC<SettingsApiKeyModalProps> = ({
         setErrorMessage(
           result.error || 'Khóa API không hợp lệ hoặc thiếu quyền hạn cần thiết.'
         );
-        if (result.isConnectionError && isMobileOrApk()) {
-          setShowServerBox(true);
-        }
       }
     } catch (err: any) {
       setErrorMessage(
         err?.message || 'Không thể kiểm tra khóa API. Vui lòng kiểm tra kết nối mạng và thử lại.'
       );
-      if (isMobileOrApk()) {
-        setShowServerBox(true);
-      }
     } finally {
       setIsValidating(false);
     }
@@ -211,7 +205,9 @@ export const SettingsApiKeyModal: React.FC<SettingsApiKeyModalProps> = ({
                 <div className="text-[11px] text-slate-400">
                   {savedKey
                     ? `Đang sử dụng khóa cá nhân: ${savedKey.slice(0, 6)}...${savedKey.slice(-4)}`
-                    : 'Đang dùng khóa mặc định từ hệ thống / máy chủ'}
+                    : isMobileOrApk() && !hasReachablePublicBackendOnApk()
+                    ? 'Chưa nhập khóa cá nhân (đang ưu tiên tài khoản Google nếu đã đăng nhập)'
+                    : 'Đang dùng tài khoản Google hoặc khóa mặc định từ hệ thống'}
                 </div>
               </div>
             </div>
@@ -321,10 +317,7 @@ export const SettingsApiKeyModal: React.FC<SettingsApiKeyModalProps> = ({
                 )}
               </div>
               <p className="text-[10.5px] text-slate-400 leading-snug">
-                Đang trỏ tới: <span className="text-slate-300 font-mono break-all">{getApiBaseUrl()}</span>.
-                {!getCustomServerUrl() && (
-                  <> URL xem trước AI Studio chưa công khai cho APK rời. Hãy bấm <strong>Deploy</strong> trong AI Studio (hoặc triển khai <code className="text-sky-300">server.ts</code> lên Cloud Run / Render / Railway, hoặc chạy Wi-Fi LAN <code className="text-sky-300">http://IP:3000</code>) rồi dán URL thật vào đây:</>
-                )}
+                Khóa Gemini API cá nhân và đăng nhập Google đã kết nối trực tiếp Google AI trên APK. Chỉ cần nhập URL dưới đây nếu bạn muốn chạy thêm máy chủ CPython Linux riêng (<span className="text-slate-300 font-mono break-all">{getCustomServerUrl() || getApiBaseUrl()}</span>):
               </p>
               <div className="flex items-center space-x-1.5">
                 <input

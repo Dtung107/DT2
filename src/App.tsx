@@ -75,6 +75,9 @@ import {
 import {
   initFirebaseAuth,
   signInWithGoogleAccount,
+  requestGoogleAiAuthorization,
+  getGoogleOAuthAccessToken,
+  subscribeGoogleAiTokenStatus,
   saveCloudLesson,
   formatFirestoreUiError,
   CloudWorkspaceSettings,
@@ -289,34 +292,69 @@ function MainIDEApp() {
     }, 2600);
   };
 
-  // Firebase Auth state
+  // Firebase Auth & Google AI OAuth state
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [hasGoogleAiToken, setHasGoogleAiToken] = useState<boolean>(() =>
+    Boolean(getGoogleOAuthAccessToken())
+  );
 
-  // AI Server Status Indicator state (Requirement 9)
+  // AI Server Status Indicator state
   const [aiStatus, setAiStatus] = useState<'online' | 'offline' | 'checking'>('checking');
+  const [aiSource, setAiSource] = useState<'server' | 'google_oauth' | 'direct_key' | 'none'>('none');
   const [aiStatusTooltip, setAiStatusTooltip] = useState<string>('Đang kiểm tra kết nối AI...');
 
-  const handleCheckAiStatus = async () => {
+  const handleCheckAiStatus = useCallback(async () => {
     setAiStatus('checking');
     try {
       const res = await checkAIServerStatus();
       setAiStatus(res.online ? 'online' : 'offline');
+      setAiSource(res.source);
       setAiStatusTooltip(res.message);
-    } catch (e: any) {
+    } catch {
       setAiStatus('offline');
-      setAiStatusTooltip('Không thể kết nối đến máy chủ AI');
+      setAiSource('none');
+      setAiStatusTooltip('Không thể kết nối đến dịch vụ AI');
+    }
+  }, []);
+
+  const handleRequestGoogleAiAuth = async (): Promise<{ ok: boolean; message?: string }> => {
+    try {
+      const token = await requestGoogleAiAuthorization();
+      await handleCheckAiStatus();
+      if (token) {
+        const msg = 'Đã kích hoạt Gemini AI qua tài khoản Google!';
+        showToast(msg);
+        return { ok: true, message: msg };
+      }
+      return {
+        ok: false,
+        message: 'Chưa nhận được quyền truy cập Google AI. Bạn có thể thử lại hoặc nhập Khóa API cá nhân.',
+      };
+    } catch (err) {
+      const msg = formatFirebaseAuthError(err);
+      showToast(msg);
+      return { ok: false, message: msg };
     }
   };
 
   useEffect(() => {
-    handleCheckAiStatus();
-    const unsubscribe = initFirebaseAuth(({ authReady: ready, user }) => {
+    const unsubscribeAuth = initFirebaseAuth(({ authReady: ready, user }) => {
       setAuthReady(ready);
       setFirebaseUser(user);
     });
-    return () => unsubscribe();
+    const unsubscribeToken = subscribeGoogleAiTokenStatus(() => {
+      setHasGoogleAiToken(Boolean(getGoogleOAuthAccessToken()));
+    });
+    return () => {
+      unsubscribeAuth();
+      unsubscribeToken();
+    };
   }, []);
+
+  useEffect(() => {
+    void handleCheckAiStatus();
+  }, [firebaseUser, hasGoogleAiToken, handleCheckAiStatus]);
   void authReady;
 
   // Editor, execution & AI stream abort refs
@@ -1875,6 +1913,7 @@ function MainIDEApp() {
         }}
         onSwitchGoogleAccount={handleSwitchGoogleAccount}
         firebaseUser={firebaseUser}
+        hasGoogleAiToken={hasGoogleAiToken}
         onServerUrlChanged={() => {
           handleCheckAiStatus();
           resetCPythonWarmState();
@@ -2001,6 +2040,15 @@ function MainIDEApp() {
         onSaveLessonToCloud={handleSaveLessonToCloud}
         onOpenLessonHistory={() => {
           setFirebaseCloudTab('lessons');
+          setFirebaseModalOpen(true);
+        }}
+        aiStatus={aiStatus}
+        aiSource={aiSource}
+        firebaseUser={firebaseUser}
+        hasGoogleAiToken={hasGoogleAiToken}
+        onRequestGoogleAiAuth={handleRequestGoogleAiAuth}
+        onOpenFirebaseAuth={() => {
+          setFirebaseCloudTab('settings');
           setFirebaseModalOpen(true);
         }}
         onInsertCodeToEditor={(snippet) => {

@@ -1,0 +1,273 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile isolated per Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified email address of the user (PII, owner-only).",
+          "maxLength": 320,
+          "minLength": 3
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in the IDE header and cloud modal.",
+          "maxLength": 120,
+          "minLength": 1
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional avatar URL from Google profile.",
+          "maxLength": 1024
+        },
+        "authProvider": {
+          "type": "string",
+          "enum": ["google", "password"],
+          "description": "Primary authentication provider used.",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": ["uid", "email", "displayName", "authProvider", "createdAt", "updatedAt"]
+    },
+    "PythonProject": {
+      "title": "PythonProject",
+      "description": "A Python (.py) source file/project stored in Cloud Firestore per user UID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the project owner.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Python filename ending in .py.",
+          "maxLength": 120,
+          "minLength": 4,
+          "pattern": "^[^/\\\\]{1,116}\\.py$"
+        },
+        "content": {
+          "type": "string",
+          "description": "Python source code content.",
+          "maxLength": 400000
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional short summary of the Python script.",
+          "maxLength": 500
+        },
+        "lineCount": {
+          "type": "integer",
+          "description": "Number of lines in the script."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when project was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when project was last updated."
+        }
+      },
+      "required": ["ownerId", "name", "content", "createdAt", "updatedAt"]
+    },
+    "LessonRecord": {
+      "title": "LessonRecord",
+      "description": "AI-generated or saved Python lesson/explanation record in the user's lesson history.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the lesson owner.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Title of the Python lesson or explanation.",
+          "maxLength": 200,
+          "minLength": 1
+        },
+        "topic": {
+          "type": "string",
+          "description": "Topic or filename associated with the lesson.",
+          "maxLength": 120
+        },
+        "source": {
+          "type": "string",
+          "enum": ["explain", "chat", "debug", "lesson", "manual"],
+          "description": "Origin of the lesson record.",
+          "maxLength": 32
+        },
+        "codeSnippet": {
+          "type": "string",
+          "description": "Associated Python code snippet.",
+          "maxLength": 50000
+        },
+        "content": {
+          "type": "string",
+          "description": "Full lesson text or explanation markdown.",
+          "maxLength": 100000,
+          "minLength": 1
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when lesson was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when lesson was last updated."
+        }
+      },
+      "required": ["ownerId", "title", "source", "content", "createdAt", "updatedAt"]
+    },
+    "UserNote": {
+      "title": "UserNote",
+      "description": "Personal study or coding note stored in Cloud Firestore per user UID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the note owner.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Short title of the note.",
+          "maxLength": 160,
+          "minLength": 1
+        },
+        "content": {
+          "type": "string",
+          "description": "Body or code snippet of the note.",
+          "maxLength": 50000
+        },
+        "color": {
+          "type": "string",
+          "enum": ["amber", "sky", "emerald", "rose", "slate"],
+          "description": "Card accent color.",
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was last updated."
+        }
+      },
+      "required": ["ownerId", "title", "content", "color", "createdAt", "updatedAt"]
+    },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Synced IDE preferences (font size, themes, keyboard shortcuts) isolated per user UID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the settings owner.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fontSize": {
+          "type": "integer",
+          "description": "Editor font size in pixels (11-26)."
+        },
+        "terminalFontSize": {
+          "type": "integer",
+          "description": "Terminal font size in pixels (10-24)."
+        },
+        "keySize": {
+          "type": "string",
+          "enum": ["small", "medium", "large"],
+          "description": "Mobile quick-shortcut bar size.",
+          "maxLength": 16
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["cpython", "pyodide"],
+          "description": "Preferred Python execution engine.",
+          "maxLength": 16
+        },
+        "syntaxTheme": {
+          "type": "object",
+          "description": "Custom Python syntax color map."
+        },
+        "terminalTheme": {
+          "type": "object",
+          "description": "Custom Terminal color map."
+        },
+        "shortcuts": {
+          "type": "array",
+          "description": "Bounded list of quick keyboard shortcut items."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were last updated."
+        }
+      },
+      "required": ["ownerId", "fontSize", "keySize", "engine", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile document containing private email and display info."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/PythonProject" },
+      "description": "User's Python (.py) code projects stored in Firestore, isolated by userId."
+    },
+    "/users/{userId}/lessons/{lessonId}": {
+      "schema": { "$ref": "#/entities/LessonRecord" },
+      "description": "User's AI lesson and code explanation history stored in Firestore, isolated by userId."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/UserNote" },
+      "description": "User's personal coding notes stored in Firestore, isolated by userId."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "User's synced IDE configuration stored in Firestore, isolated by userId."
+    }
+  }
+}

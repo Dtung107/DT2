@@ -58,6 +58,7 @@ interface DrawerMenuProps {
   onOpenFirebaseCloud?: () => void;
   onSwitchGoogleAccount?: () => void;
   firebaseUser?: User | null;
+  hasGoogleAiToken?: boolean;
   onServerUrlChanged?: () => void;
   fontSize: number;
   onChangeFontSize: (delta: number) => void;
@@ -84,6 +85,7 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
   onOpenFirebaseCloud,
   onSwitchGoogleAccount,
   firebaseUser,
+  hasGoogleAiToken = false,
   onServerUrlChanged,
   fontSize,
   onChangeFontSize,
@@ -354,6 +356,17 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
                             ? firebaseUser?.email || 'Cloud Firestore: Dự án, Bài giảng & Ghi chú'
                             : 'Dự án .py, Lịch sử bài giảng & Ghi chú'}
                         </div>
+                        {firebaseUser?.providerData?.some((p) => p.providerId === 'google.com') && (
+                          <div
+                            className={`text-[10px] truncate mt-0.5 ${
+                              hasGoogleAiToken ? 'text-emerald-300' : 'text-amber-300/90'
+                            }`}
+                          >
+                            {hasGoogleAiToken
+                              ? 'Gemini AI: Sẵn sàng qua tài khoản Google'
+                              : 'Gemini AI: Chạm Trợ lý AI để kích hoạt phiên'}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <ChevronRight className="w-4.5 h-4.5 text-cyan-400 shrink-0" />
@@ -404,11 +417,14 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
                       {activeCustomUrl
                         ? 'Máy chủ đang chọn (Tùy chỉnh)'
                         : isMobileOrApk()
-                        ? 'Chưa chọn máy chủ riêng (APK)'
+                        ? 'Chế độ Google Play Độc Lập (APK)'
                         : 'Máy chủ Web (Nội bộ)'}
                     </div>
                     <div className="text-[10px] text-cyan-300/75 break-all font-mono mt-0.5">
-                      {activeCustomUrl || getApiBaseUrl() || 'Kết nối trực tiếp cùng tên miền'}
+                      {activeCustomUrl ||
+                        (isMobileOrApk()
+                          ? 'Pyodide, Google Sign-In & Gemini AI chạy trực tiếp'
+                          : getApiBaseUrl() || 'Kết nối trực tiếp cùng tên miền')}
                     </div>
                   </div>
                 </div>

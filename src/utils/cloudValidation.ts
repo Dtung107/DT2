@@ -333,6 +333,7 @@ export function formatFirebaseAuthError(err: unknown): string {
     case 'auth/too-many-requests':
       return 'Quá nhiều lần thử liên tiếp. Vui lòng đợi ít phút rồi thử lại.';
     case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
       return 'Bạn đã đóng cửa sổ đăng nhập Google trước khi hoàn tất.';
     case 'auth/popup-blocked':
       return 'Trình duyệt đang chặn cửa sổ bật lên (popup). Đang chuyển sang đăng nhập toàn trang...';
@@ -342,6 +343,8 @@ export function formatFirebaseAuthError(err: unknown): string {
       return 'Tên miền hiện tại chưa được thêm vào Authorized Domains trong Firebase Authentication.';
     case 'auth/network-request-failed':
       return 'Lỗi kết nối mạng khi liên hệ máy chủ xác thực Firebase.';
+    case 'apk/developer-error':
+      return msg || 'Ứng dụng Android (org.pydroid3.web) chưa khớp mã SHA-1 trên Firebase / Google Cloud Console.';
     default:
       return msg || 'Xác thực Firebase không thành công. Vui lòng thử lại.';
   }

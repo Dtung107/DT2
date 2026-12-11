@@ -18,7 +18,7 @@ export interface SavedServerEntry {
 
 export function isMobileOrApk(): boolean {
   if (typeof window === 'undefined') return false;
-  const isCap = !!(window as any).Capacitor?.isNativePlatform?.() || !!(window as any).Capacitor;
+  const isCap = Boolean((window as any).Capacitor?.isNativePlatform?.());
   const isCapProtocol = window.location.protocol === 'capacitor:' || window.location.protocol === 'file:';
   const isLocalHost =
     window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';

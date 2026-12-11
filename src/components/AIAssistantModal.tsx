@@ -21,6 +21,7 @@ import {
   BookmarkPlus,
   History,
 } from 'lucide-react';
+import { User as FirebaseUser } from 'firebase/auth';
 import { AIDebugResult } from '../types';
 import { prewarmAIServer, requestAIChatStream, ChatMessage } from '../services/geminiService';
 import { deriveLessonTitle, LessonSource } from '../utils/cloudValidation';
@@ -49,6 +50,34 @@ interface AIAssistantModalProps {
     content: string;
   }) => Promise<{ ok: boolean; message: string }>;
   onOpenLessonHistory?: () => void;
+  aiStatus?: 'online' | 'offline' | 'checking';
+  aiSource?: 'server' | 'google_oauth' | 'direct_key' | 'none';
+  firebaseUser?: FirebaseUser | null;
+  hasGoogleAiToken?: boolean;
+  onRequestGoogleAiAuth?: () => Promise<{ ok: boolean; message?: string }>;
+  onOpenFirebaseAuth?: () => void;
+}
+
+function stripInternalAuthPrefix(text: string): string {
+  return text
+    .replace(/^⚠️\s*/i, '')
+    .replace(/^Lỗi:\s*/i, '')
+    .replace(/^GOOGLE_AI_REAUTH_REQUIRED:\s*/i, '')
+    .replace(/^AI_AUTH_REQUIRED:\s*/i, '')
+    .trim();
+}
+
+function isAuthActionableText(text: string): boolean {
+  return (
+    text.includes('GOOGLE_AI_REAUTH_REQUIRED') ||
+    text.includes('AI_AUTH_REQUIRED') ||
+    text.includes('PERMISSION_DENIED') ||
+    text.includes('đăng nhập') ||
+    text.includes('cấp quyền') ||
+    text.includes('Kết nối lại Google AI') ||
+    text.includes('Khóa API') ||
+    text.includes('Khóa Gemini')
+  );
 }
 
 const QUICK_SUGGESTIONS = [
@@ -78,8 +107,15 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
   onOpenApiKeySettings,
   onSaveLessonToCloud,
   onOpenLessonHistory,
+  aiStatus = 'checking',
+  aiSource = 'none',
+  firebaseUser = null,
+  hasGoogleAiToken = false,
+  onRequestGoogleAiAuth,
+  onOpenFirebaseAuth,
 }) => {
   const [activeTab, setActiveTab] = useState<'chat' | 'debug' | 'explain'>(initialTab);
+  const [authorizingGoogleAi, setAuthorizingGoogleAi] = useState(false);
 
   // Chat state
   const [messages, setMessages] = useState<ChatMessage[]>(() => [
@@ -98,6 +134,66 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
   const [appliedDebug, setAppliedDebug] = useState(false);
   const [savingLessonId, setSavingLessonId] = useState<string | null>(null);
   const [lessonNotice, setLessonNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const isGoogleUser = Boolean(
+    firebaseUser?.providerData?.some((p) => p.providerId === 'google.com')
+  );
+
+  const handleQuickGoogleAiAuth = async () => {
+    if (!onRequestGoogleAiAuth || authorizingGoogleAi) return;
+    setAuthorizingGoogleAi(true);
+    try {
+      const res = await onRequestGoogleAiAuth();
+      setLessonNotice({
+        ok: res.ok,
+        text:
+          res.message ||
+          (res.ok
+            ? 'Đã kết nối Gemini AI qua tài khoản Google!'
+            : 'Chưa thể kích hoạt quyền Google AI.'),
+      });
+    } finally {
+      setAuthorizingGoogleAi(false);
+    }
+  };
+
+  const renderInlineAuthActions = () => (
+    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+      {isGoogleUser && onRequestGoogleAiAuth && (
+        <button
+          type="button"
+          onClick={() => void handleQuickGoogleAiAuth()}
+          disabled={authorizingGoogleAi}
+          className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center space-x-1.5 transition disabled:opacity-60"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>{authorizingGoogleAi ? 'Đang kết nối...' : 'Kết nối lại Google AI'}</span>
+        </button>
+      )}
+      {!firebaseUser && onOpenFirebaseAuth && (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onOpenFirebaseAuth();
+          }}
+          className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-900 text-[11px] font-bold flex items-center space-x-1.5 transition"
+        >
+          <span>Đăng nhập Google</span>
+        </button>
+      )}
+      {onOpenApiKeySettings && (
+        <button
+          type="button"
+          onClick={onOpenApiKeySettings}
+          className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/50 text-amber-200 text-[11px] font-semibold flex items-center space-x-1.5 transition"
+        >
+          <Key className="w-3.5 h-3.5 text-amber-300" />
+          <span>Nhập Khóa API</span>
+        </button>
+      )}
+    </div>
+  );
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLInputElement>(null);
@@ -206,14 +302,16 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
 
       let friendlyError = 'Không thể kết nối đến Trợ lý AI lúc này. Vui lòng thử lại sau giây lát.';
       const raw = err?.message || '';
-      if (raw.includes('503') || raw.includes('high demand') || raw.includes('UNAVAILABLE') || raw.includes('quá tải')) {
+      if (raw.includes('GOOGLE_AI_REAUTH_REQUIRED') || raw.includes('AI_AUTH_REQUIRED')) {
+        friendlyError = stripInternalAuthPrefix(raw);
+      } else if (raw.includes('503') || raw.includes('high demand') || raw.includes('UNAVAILABLE') || raw.includes('quá tải')) {
         friendlyError = 'Hệ thống AI đang xử lý lượng yêu cầu cao. Bạn vui lòng nhấn gửi lại sau vài giây nhé!';
       } else if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
         friendlyError = 'Hệ thống AI đang tạm thời đạt giới hạn lưu lượng miễn phí. Vui lòng thử lại sau 1-2 phút nhé!';
       } else if (raw.includes('Model AI') || raw.includes('(400)') || raw.includes('(504)') || raw.includes('quá thời gian chờ')) {
         friendlyError = raw;
       } else if (raw.includes('HTML response') || raw.includes('404')) {
-        friendlyError = 'Bản APK chưa kết nối được tới máy chủ Cloud Backend. Hãy mở Menu > Máy Chủ AI & Backend Cloud > Cấu hình để nhập URL máy chủ đã triển khai.';
+        friendlyError = 'Chưa kết nối được dịch vụ Gemini AI. Vui lòng đăng nhập tài khoản Google hoặc nhập Khóa Gemini API cá nhân để sử dụng trực tiếp.';
       } else if (
         raw.includes('Hết thời gian') ||
         raw.includes('Failed to fetch') ||
@@ -221,10 +319,12 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
         raw.includes('Backend') ||
         raw.includes('API Key') ||
         raw.includes('Khóa') ||
+        raw.includes('PERMISSION_DENIED') ||
+        raw.includes('Google') ||
         raw.includes('không trả về nội dung') ||
         raw.includes('Lỗi kết nối')
       ) {
-        friendlyError = raw;
+        friendlyError = stripInternalAuthPrefix(raw);
       }
 
       const errorMsg: ChatMessage = {
@@ -297,21 +397,29 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
         className="w-full max-w-2xl h-full max-h-[760px] bg-[#161a25] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header with Title and Model Badge */}
-        <div className="px-4 py-3 bg-[#1e2333] border-b border-slate-700/80 flex items-center justify-between shrink-0">
-          <div className="flex items-center space-x-2.5">
-            <div className="p-2 rounded-xl bg-gradient-to-tr from-sky-500 via-indigo-500 to-amber-500 text-white shadow-md">
+        {/* Header with Title and Active AI Source */}
+        <div className="px-3.5 sm:px-4 py-3 bg-[#1e2333] border-b border-slate-700/80 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center space-x-2.5 min-w-0">
+            <div className="p-2 rounded-xl bg-gradient-to-tr from-sky-500 via-indigo-500 to-amber-500 text-white shadow-md shrink-0">
               <Sparkles className="w-5 h-5 text-yellow-300" />
             </div>
-            <div>
-              <h2 className="font-bold text-base text-slate-100 flex items-center space-x-2">
-                <span>Trợ Lý Lập Trình AI</span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-sky-500/20 text-sky-300 font-semibold border border-sky-500/30">
+            <div className="min-w-0">
+              <h2 className="font-bold text-sm sm:text-base text-slate-100 flex items-center gap-1.5 truncate">
+                <span className="truncate">Trợ Lý Lập Trình AI</span>
+                <span className="hidden sm:inline-block px-2 py-0.5 rounded-full text-[10px] bg-sky-500/20 text-sky-300 font-semibold border border-sky-500/30 shrink-0">
                   Gemini Flash AI
                 </span>
               </h2>
-              <p className="text-[11px] text-slate-400">
-                Gỡ lỗi thông minh, giải thích mã nguồn & trò chuyện trực tiếp 24/7
+              <p className="text-[11px] text-slate-400 truncate">
+                {aiSource === 'google_oauth'
+                  ? `Đang dùng tài khoản Google (${firebaseUser?.email || 'Google AI'})`
+                  : aiSource === 'direct_key'
+                  ? 'Đang dùng Khóa Gemini API cá nhân (Trực tiếp)'
+                  : aiStatus === 'offline' && isGoogleUser && !hasGoogleAiToken
+                  ? 'Đã đăng nhập Google — chạm "Kết nối lại Google AI" để kích hoạt'
+                  : aiStatus === 'offline'
+                  ? 'Đăng nhập Google hoặc nhập Khóa API để sử dụng Trợ lý AI'
+                  : 'Gemini Flash AI • Gỡ lỗi & giải thích mã nguồn 24/7'}
               </p>
             </div>
           </div>
@@ -379,19 +487,19 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
         </div>
 
         {/* 3 Unified Tabs: Trò Chuyện (Chat), Gỡ Lỗi (Debug), Giải Thích (Explain) */}
-        <div className="flex items-center bg-[#12151e] px-3 pt-2 border-b border-slate-800 text-xs shrink-0 overflow-x-auto">
+        <div className="flex items-center bg-[#12151e] px-3 pt-2 border-b border-slate-800 text-xs shrink-0 overflow-x-auto no-scrollbar">
           <button
             onClick={() => {
               setLessonNotice(null);
               setActiveTab('chat');
             }}
-            className={`pb-2 px-3 font-semibold border-b-2 flex items-center space-x-1.5 transition ${
+            className={`pb-2 px-3 font-semibold border-b-2 flex items-center space-x-1.5 whitespace-nowrap shrink-0 transition ${
               activeTab === 'chat'
                 ? 'border-sky-500 text-sky-400'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <MessageSquareCode className="w-3.5 h-3.5" />
+            <MessageSquareCode className="w-3.5 h-3.5 shrink-0" />
             <span>Trò Chuyện AI</span>
           </button>
 
@@ -403,14 +511,14 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
                 onRetryDebug(false);
               }
             }}
-            className={`pb-2 px-3 font-semibold border-b-2 flex items-center space-x-1.5 transition ${
+            className={`pb-2 px-3 font-semibold border-b-2 flex items-center space-x-1.5 whitespace-nowrap shrink-0 transition ${
               activeTab === 'debug'
                 ? 'border-rose-500 text-rose-400'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <Bug className="w-3.5 h-3.5" />
-            <span>Gỡ Lỗi & Tự Sửa Mã</span>
+            <Bug className="w-3.5 h-3.5 shrink-0" />
+            <span>Gỡ Lỗi &amp; Sửa Mã</span>
           </button>
 
           <button
@@ -421,16 +529,59 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
                 onAskExplain(false);
               }
             }}
-            className={`pb-2 px-3 font-semibold border-b-2 flex items-center space-x-1.5 transition ${
+            className={`pb-2 px-3 font-semibold border-b-2 flex items-center space-x-1.5 whitespace-nowrap shrink-0 transition ${
               activeTab === 'explain'
                 ? 'border-indigo-500 text-indigo-400'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5" />
+            <BookOpen className="w-3.5 h-3.5 shrink-0" />
             <span>Giải Thích Mã</span>
           </button>
         </div>
+
+        {aiStatus === 'offline' && aiSource === 'none' && (
+          <div className="mx-3 mt-2.5 px-3 py-2.5 rounded-xl border border-amber-500/40 bg-amber-950/35 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <span className="text-[11.5px] leading-snug flex-1 min-w-[180px]">
+              {isGoogleUser && !hasGoogleAiToken
+                ? 'Bạn đã đăng nhập Google. Kích hoạt lại quyền Gemini AI để dùng trực tiếp bằng tài khoản Google.'
+                : 'Đăng nhập bằng tài khoản Google hoặc nhập Khóa Gemini API cá nhân để sử dụng Trợ lý AI.'}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isGoogleUser && onRequestGoogleAiAuth && (
+                <button
+                  type="button"
+                  onClick={() => void handleQuickGoogleAiAuth()}
+                  disabled={authorizingGoogleAi}
+                  className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-[11px] disabled:opacity-60"
+                >
+                  {authorizingGoogleAi ? 'Đang kết nối...' : 'Kết nối lại Google AI'}
+                </button>
+              )}
+              {!firebaseUser && onOpenFirebaseAuth && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenFirebaseAuth();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-900 font-bold text-[11px]"
+                >
+                  Đăng nhập Google
+                </button>
+              )}
+              {onOpenApiKeySettings && (
+                <button
+                  type="button"
+                  onClick={onOpenApiKeySettings}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 border border-amber-500/50 text-amber-200 font-semibold text-[11px]"
+                >
+                  Khóa API
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {lessonNotice && (
           <div
@@ -500,6 +651,11 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
                       }`}
                     >
                       <div className="whitespace-pre-wrap">{msg.content}</div>
+
+                      {!isUser &&
+                        msg.content.startsWith('⚠️ ') &&
+                        isAuthActionableText(msg.content) &&
+                        renderInlineAuthActions()}
 
                       {!isUser &&
                         msg.id !== 'welcome' &&
@@ -657,8 +813,13 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
                       <span>Nguyên Nhân &amp; Cách Khắc Phục</span>
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-300 leading-relaxed whitespace-pre-line">
-                      {debugResult.explanation || 'Đang phân tích nguyên nhân chi tiết...'}
+                      {debugResult.explanation
+                        ? stripInternalAuthPrefix(debugResult.explanation)
+                        : 'Đang phân tích nguyên nhân chi tiết...'}
                     </p>
+                    {(debugResult.errorType === 'API Error' ||
+                      isAuthActionableText(debugResult.explanation || '')) &&
+                      renderInlineAuthActions()}
                   </div>
                 )}
 
@@ -792,7 +953,12 @@ export const AIAssistantModal: React.FC<AIAssistantModalProps> = ({
                   </div>
                 </div>
                 <div className="p-4 rounded-xl bg-[#191d2a] border border-slate-800 text-xs sm:text-sm text-slate-200 leading-relaxed whitespace-pre-wrap select-text">
-                  {explanationText}
+                  {explanationText.startsWith('Lỗi:')
+                    ? stripInternalAuthPrefix(explanationText)
+                    : explanationText}
+                  {explanationText.startsWith('Lỗi:') &&
+                    isAuthActionableText(explanationText) &&
+                    renderInlineAuthActions()}
                 </div>
               </div>
             ) : (

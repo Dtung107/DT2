@@ -7,6 +7,27 @@ import {
   wakeBackendServer,
   hasReachablePublicBackendOnApk,
 } from '../utils/apiConfig';
+import {
+  getGoogleOAuthAccessToken,
+  clearGoogleOAuthAccessToken,
+  getCurrentFirebaseUser,
+  hasGoogleProviderSignedIn,
+} from './firebaseService';
+import {
+  DIRECT_GEMINI_MODELS,
+  GeminiStrategyDecision,
+  selectGeminiAuthStrategy,
+  buildDirectGeminiGenerateUrl,
+  buildDirectGeminiModelsListUrl,
+  buildDirectGeminiHeaders,
+  normalizeDirectChatContents,
+  extractTextFromGeminiPayload,
+  parseTaggedDebugOutput,
+  buildDirectChatSystemInstruction,
+  buildDirectDebugPrompt,
+  buildDirectExplainPrompt,
+  classifyDirectGeminiError,
+} from '../utils/geminiDirect';
 
 export interface ChatMessage {
   id: string;
@@ -93,8 +114,10 @@ function buildAnalysisCacheKey(
 ): string {
   const base = getApiBaseUrl();
   const key = getSavedGeminiApiKey();
-  const keyTag = key ? key.slice(-6) : 'default';
-  const payload = `${kind}|${base}|${keyTag}|${code}|${extra}|${context}`;
+  const oauth = getGoogleOAuthAccessToken();
+  const uid = getCurrentFirebaseUser()?.uid || '';
+  const authTag = key ? `k:${key.slice(-6)}` : oauth ? `g:${uid || oauth.slice(-6)}` : 'default';
+  const payload = `${kind}|${base}|${authTag}|${code}|${extra}|${context}`;
   return `${kind}:${hashString(payload)}:${code.length}`;
 }
 
@@ -179,12 +202,11 @@ function buildFriendlyNetworkError(err: any): Error {
     msg.includes('Load failed');
 
   if (isNet) {
-    const base = getApiBaseUrl();
     if (isMobileOrApk()) {
       return new Error(
         isTimeout
-          ? `Hết thời gian chờ phản hồi từ máy chủ AI (${base || 'chưa cấu hình'}). Vui lòng thử lại sau giây lát.`
-          : `Không thể kết nối tới máy chủ Backend (${base || 'chưa cấu hình'}). Bản APK không có máy chủ nội bộ và URL xem trước AI Studio không mở cho ứng dụng rời; hãy triển khai server lên Cloud Run / Render rồi nhập URL đó vào Cài đặt Máy chủ.`
+          ? 'Hết thời gian chờ phản hồi từ Gemini AI. Vui lòng kiểm tra mạng và thử lại.'
+          : 'Không thể kết nối tới dịch vụ Gemini AI. Hãy kiểm tra Internet hoặc đăng nhập Google / nhập Khóa Gemini API cá nhân.'
       );
     }
     return new Error(
@@ -266,8 +288,282 @@ export function getAuthHeaders(): Record<string, string> {
   return headers;
 }
 
+type DirectCredential = { type: 'oauth'; token: string } | { type: 'apiKey'; token: string };
+
+function resolveCurrentGeminiStrategy(): GeminiStrategyDecision {
+  const isApk = isMobileOrApk();
+  const hasBackend = !isApk || hasReachablePublicBackendOnApk();
+  const isStandaloneApk = isApk && !hasReachablePublicBackendOnApk();
+
+  return selectGeminiAuthStrategy({
+    savedApiKey: getSavedGeminiApiKey(),
+    googleAccessToken: getGoogleOAuthAccessToken(),
+    hasReachableBackend: hasBackend,
+    isStandaloneApk,
+    isGoogleSignedIn: hasGoogleProviderSignedIn(getCurrentFirebaseUser()),
+  });
+}
+
+function getDirectCredentialOrThrow(strategy: GeminiStrategyDecision): DirectCredential | null {
+  if (strategy.mode === 'google_oauth') {
+    return { type: 'oauth', token: strategy.accessToken };
+  }
+  if (strategy.mode === 'direct_key') {
+    return { type: 'apiKey', token: strategy.apiKey };
+  }
+  if (strategy.mode === 'missing_auth') {
+    if (strategy.reason === 'google_needs_reauth') {
+      throw new Error(
+        'GOOGLE_AI_REAUTH_REQUIRED: Bạn đã đăng nhập Google nhưng phiên cấp quyền Gemini AI cần được kích hoạt lại. Hãy bấm "Kết nối lại Google AI" hoặc nhập Khóa API cá nhân.'
+      );
+    }
+    throw new Error(
+      'AI_AUTH_REQUIRED: Vui lòng đăng nhập bằng tài khoản Google (hoặc nhập Khóa Gemini API cá nhân) để sử dụng Trợ lý AI.'
+    );
+  }
+  return null;
+}
+
+async function executeDirectGeminiGenerate(params: {
+  credential: DirectCredential;
+  contents: { role: 'user' | 'model'; parts: { text: string }[] }[];
+  systemInstruction?: string;
+  temperature?: number;
+  signal?: AbortSignal;
+}): Promise<string> {
+  let lastError: Error | null = null;
+
+  for (let i = 0; i < DIRECT_GEMINI_MODELS.length; i++) {
+    const model = DIRECT_GEMINI_MODELS[i];
+    if (params.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const url = buildDirectGeminiGenerateUrl(model, false);
+    const body: Record<string, any> = {
+      contents: params.contents,
+      generationConfig: {
+        temperature: params.temperature ?? 0.3,
+      },
+    };
+    if (params.systemInstruction) {
+      body.systemInstruction = {
+        parts: [{ text: params.systemInstruction }],
+      };
+    }
+
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: buildDirectGeminiHeaders(params.credential),
+          body: JSON.stringify(body),
+          signal: params.signal,
+        },
+        45000
+      );
+    } catch (err: any) {
+      if (params.signal?.aborted) throw err;
+      throw buildFriendlyNetworkError(err);
+    }
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      const classified = classifyDirectGeminiError(
+        response.status,
+        errorText,
+        params.credential.type
+      );
+      if (classified.shouldClearOAuthToken) {
+        clearGoogleOAuthAccessToken();
+      }
+      lastError = new Error(classified.message);
+      if (classified.retryNextModel && i < DIRECT_GEMINI_MODELS.length - 1) {
+        continue;
+      }
+      throw lastError;
+    }
+
+    const payload = await response.json().catch(() => ({}));
+    const text = extractTextFromGeminiPayload(payload);
+    if (text.trim()) {
+      return text;
+    }
+    lastError = new Error('Gemini AI không trả về nội dung.');
+  }
+
+  throw lastError || new Error('Không thể nhận phản hồi từ Gemini AI.');
+}
+
+async function executeDirectGeminiStream(params: {
+  credential: DirectCredential;
+  contents: { role: 'user' | 'model'; parts: { text: string }[] }[];
+  systemInstruction?: string;
+  temperature?: number;
+  signal?: AbortSignal;
+  onDelta: (delta: string, accumulated: string) => void;
+}): Promise<string> {
+  let lastError: Error | null = null;
+
+  for (let i = 0; i < DIRECT_GEMINI_MODELS.length; i++) {
+    const model = DIRECT_GEMINI_MODELS[i];
+    if (params.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const url = buildDirectGeminiGenerateUrl(model, true);
+    const body: Record<string, any> = {
+      contents: params.contents,
+      generationConfig: {
+        temperature: params.temperature ?? 0.4,
+      },
+    };
+    if (params.systemInstruction) {
+      body.systemInstruction = {
+        parts: [{ text: params.systemInstruction }],
+      };
+    }
+
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            ...buildDirectGeminiHeaders(params.credential),
+            Accept: 'text/event-stream',
+          },
+          body: JSON.stringify(body),
+          signal: params.signal,
+        },
+        45000
+      );
+    } catch (err: any) {
+      if (params.signal?.aborted) throw err;
+      throw buildFriendlyNetworkError(err);
+    }
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      const classified = classifyDirectGeminiError(
+        response.status,
+        errorText,
+        params.credential.type
+      );
+      if (classified.shouldClearOAuthToken) {
+        clearGoogleOAuthAccessToken();
+      }
+      lastError = new Error(classified.message);
+      if (classified.retryNextModel && i < DIRECT_GEMINI_MODELS.length - 1) {
+        continue;
+      }
+      throw lastError;
+    }
+
+    const ct = response.headers.get('content-type') || '';
+    if (ct.includes('application/json') || !response.body) {
+      const payload = await response.json().catch(() => ({}));
+      const text = extractTextFromGeminiPayload(payload);
+      if (text.trim()) {
+        params.onDelta(text, text);
+        return text;
+      }
+    } else {
+      let accumulated = '';
+      await consumeSseStream(response.body, (payload) => {
+        if (payload?.error) {
+          const classified = classifyDirectGeminiError(
+            payload.error.code || 500,
+            JSON.stringify(payload),
+            params.credential.type
+          );
+          if (classified.shouldClearOAuthToken) {
+            clearGoogleOAuthAccessToken();
+          }
+          throw new Error(classified.message);
+        }
+        const chunk = extractTextFromGeminiPayload(payload);
+        if (chunk) {
+          accumulated += chunk;
+          params.onDelta(chunk, accumulated);
+        }
+      });
+
+      if (accumulated.trim()) {
+        return accumulated;
+      }
+    }
+
+    // Fallback to non-streaming call on the same model if SSE yielded no text
+    if (!params.signal?.aborted) {
+      const fallbackText = await executeDirectGeminiGenerate({
+        credential: params.credential,
+        contents: params.contents,
+        systemInstruction: params.systemInstruction,
+        temperature: params.temperature,
+        signal: params.signal,
+      });
+      if (fallbackText.trim()) {
+        params.onDelta(fallbackText, fallbackText);
+        return fallbackText;
+      }
+    }
+  }
+
+  throw lastError || new Error('Gemini AI không trả về nội dung.');
+}
+
+async function validateDirectGeminiApiKey(trimmedKey: string): Promise<{
+  valid: boolean;
+  message?: string;
+  error?: string;
+  model?: string;
+  isConnectionError?: boolean;
+}> {
+  let response: Response;
+  try {
+    response = await fetchWithTimeout(
+      buildDirectGeminiModelsListUrl(),
+      {
+        method: 'GET',
+        headers: {
+          'x-goog-api-key': trimmedKey,
+        },
+      },
+      15000
+    );
+  } catch {
+    return {
+      valid: false,
+      isConnectionError: true,
+      error: 'Không thể kết nối tới Google Gemini API. Vui lòng kiểm tra kết nối Internet.',
+    };
+  }
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => '');
+    const classified = classifyDirectGeminiError(response.status, errorText, 'apiKey');
+    return {
+      valid: false,
+      error: classified.message,
+    };
+  }
+
+  const data = await response.json().catch(() => ({}));
+  const firstModel = Array.isArray(data?.models) ? data.models[0]?.name : undefined;
+  return {
+    valid: true,
+    message: 'Khóa Gemini API hợp lệ và sẵn sàng sử dụng trực tiếp!',
+    model: typeof firstModel === 'string' ? firstModel.replace(/^models\//, '') : undefined,
+  };
+}
+
 /**
- * Validates a Gemini API Key via the server-side endpoint /api/gemini/validate
+ * Validates a Gemini API Key via direct Google REST on standalone APK (or fallback),
+ * or via /api/gemini/validate when a backend server is reachable.
  */
 export async function validateGeminiApiKey(apiKey: string): Promise<{
   valid: boolean;
@@ -279,6 +575,10 @@ export async function validateGeminiApiKey(apiKey: string): Promise<{
   const trimmedKey = apiKey.trim();
   if (!trimmedKey) {
     return { valid: false, error: 'Khóa API không được để trống.' };
+  }
+
+  if (isMobileOrApk() && !hasReachablePublicBackendOnApk()) {
+    return await validateDirectGeminiApiKey(trimmedKey);
   }
 
   const endpoint = getApiUrl('/api/gemini/validate');
@@ -293,21 +593,13 @@ export async function validateGeminiApiKey(apiKey: string): Promise<{
       },
       22000
     );
-  } catch (err: any) {
-    return {
-      valid: false,
-      isConnectionError: true,
-      error: buildFriendlyNetworkError(err).message,
-    };
+  } catch {
+    return await validateDirectGeminiApiKey(trimmedKey);
   }
 
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
-    return {
-      valid: false,
-      isConnectionError: true,
-      error: `Máy chủ (${getApiBaseUrl() || window.location.origin}) phản hồi HTTP ${response.status} không phải JSON API. Hãy kiểm tra lại URL Máy chủ Backend trong Menu.`,
-    };
+    return await validateDirectGeminiApiKey(trimmedKey);
   }
 
   const data = await response.json().catch(() => ({}));
@@ -331,10 +623,14 @@ let inflightAiWarm: Promise<boolean> | null = null;
 
 /**
  * Silently wakes/warms the backend AI server when the Assistant modal opens
- * so sleeping Cloud Run / Render containers are ready before the user hits Send.
+ * if using server_proxy mode.
  */
 export function prewarmAIServer(): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false);
+  const strategy = resolveCurrentGeminiStrategy();
+  if (strategy.mode !== 'server_proxy') {
+    return Promise.resolve(strategy.mode === 'google_oauth' || strategy.mode === 'direct_key');
+  }
   if (isMobileOrApk() && !hasReachablePublicBackendOnApk()) {
     return Promise.resolve(false);
   }
@@ -365,14 +661,48 @@ export function prewarmAIServer(): Promise<boolean> {
 }
 
 /**
- * AI Server Status Ping Check
- * Queries the server-side health & engine endpoint /api/engine/status
+ * AI Status Check
+ * Resolves Google OAuth, personal Gemini API key, or backend server status cleanly.
  */
 export async function checkAIServerStatus(): Promise<{
   online: boolean;
   message: string;
-  source: 'server' | 'direct_key' | 'none';
+  source: 'server' | 'google_oauth' | 'direct_key' | 'none';
+  reason?: 'google_needs_reauth' | 'needs_signin_or_key';
 }> {
+  const strategy = resolveCurrentGeminiStrategy();
+
+  if (strategy.mode === 'google_oauth') {
+    const email = getCurrentFirebaseUser()?.email;
+    return {
+      online: true,
+      source: 'google_oauth',
+      message: email
+        ? `Gemini AI sẵn sàng qua Google (${email})`
+        : 'Gemini AI sẵn sàng qua tài khoản Google',
+    };
+  }
+
+  if (strategy.mode === 'direct_key') {
+    return {
+      online: true,
+      source: 'direct_key',
+      message: 'Gemini AI sẵn sàng bằng Khóa API cá nhân (Kết nối trực tiếp)',
+    };
+  }
+
+  if (strategy.mode === 'missing_auth') {
+    return {
+      online: false,
+      source: 'none',
+      reason: strategy.reason,
+      message:
+        strategy.reason === 'google_needs_reauth'
+          ? 'Đã đăng nhập Google — chạm để kích hoạt lại quyền Gemini AI'
+          : 'Đăng nhập Google hoặc nhập Khóa API để dùng Trợ lý AI',
+    };
+  }
+
   try {
     const key = getSavedGeminiApiKey();
     const headers: Record<string, string> = {};
@@ -400,7 +730,7 @@ export async function checkAIServerStatus(): Promise<{
         };
       }
     }
-  } catch (e) {}
+  } catch {}
 
   return {
     online: false,
@@ -414,6 +744,22 @@ async function executeSingleDebugRequest(
   errorOutput: string,
   context?: string
 ): Promise<AIDebugResult> {
+  const strategy = resolveCurrentGeminiStrategy();
+  const credential = getDirectCredentialOrThrow(strategy);
+
+  if (credential) {
+    const prompt = buildDirectDebugPrompt(code, errorOutput, context);
+    const raw = await executeDirectGeminiGenerate({
+      credential,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      systemInstruction:
+        'Bạn là chuyên gia gỡ lỗi Python hàng đầu của Pydroid 3 Web. Luôn trả lời đúng định dạng các thẻ <<<ERRORTYPE>>>... bằng tiếng Việt.',
+      temperature: 0.2,
+    });
+    const parsed = parseTaggedDebugOutput(raw, code);
+    return normalizeDebugResult(parsed, code);
+  }
+
   let response: Response;
   try {
     response = await fetch(getApiUrl('/api/gemini/debug'), {
@@ -435,6 +781,20 @@ async function executeSingleDebugRequest(
 }
 
 async function executeSingleExplainRequest(code: string, question?: string): Promise<string> {
+  const strategy = resolveCurrentGeminiStrategy();
+  const credential = getDirectCredentialOrThrow(strategy);
+
+  if (credential) {
+    const prompt = buildDirectExplainPrompt(code, question);
+    return await executeDirectGeminiGenerate({
+      credential,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      systemInstruction:
+        'Bạn là giảng viên Python chuyên nghiệp của Pydroid 3 Web. Hãy giải thích rõ ràng, có cấu trúc, dễ đọc trên điện thoại bằng tiếng Việt.',
+      temperature: 0.3,
+    });
+  }
+
   let response: Response;
   try {
     response = await fetch(getApiUrl('/api/gemini/explain'), {
@@ -494,26 +854,30 @@ async function flushPendingBatchQueue(): Promise<void> {
     batchFlushTimer = setTimeout(flushPendingBatchQueue, 0);
   }
 
-  // Fast path: 1 item uses the dedicated single endpoint directly
-  if (batch.length === 1) {
-    const entry = batch[0];
-    try {
-      if (entry.task.type === 'debug') {
-        const res = await executeSingleDebugRequest(
-          entry.task.code,
-          entry.task.errorOutput || '',
-          entry.task.context
-        );
-        setInCache(debugCache, entry.cacheKey, res);
-        entry.resolve(res);
-      } else {
-        const res = await executeSingleExplainRequest(entry.task.code, entry.task.question);
-        setInCache(explainCache, entry.cacheKey, res);
-        entry.resolve(res);
-      }
-    } catch (err: any) {
-      entry.reject(err instanceof Error ? err : new Error(String(err)));
-    }
+  // Fast path: 1 item or non-server_proxy mode runs directly
+  const strategy = resolveCurrentGeminiStrategy();
+  if (batch.length === 1 || strategy.mode !== 'server_proxy') {
+    await Promise.all(
+      batch.map(async (entry) => {
+        try {
+          if (entry.task.type === 'debug') {
+            const res = await executeSingleDebugRequest(
+              entry.task.code,
+              entry.task.errorOutput || '',
+              entry.task.context
+            );
+            setInCache(debugCache, entry.cacheKey, res);
+            entry.resolve(res);
+          } else {
+            const res = await executeSingleExplainRequest(entry.task.code, entry.task.question);
+            setInCache(explainCache, entry.cacheKey, res);
+            entry.resolve(res);
+          }
+        } catch (err: any) {
+          entry.reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      })
+    );
     return;
   }
 
@@ -621,6 +985,36 @@ export async function requestBatchCodeAnalysis(
     }
 
     misses.push({ cacheKey, task });
+  }
+
+  const strategy = resolveCurrentGeminiStrategy();
+  if (strategy.mode !== 'server_proxy') {
+    for (const item of misses) {
+      if (item.task.type === 'debug') {
+        const normalized = await executeSingleDebugRequest(
+          item.task.code,
+          item.task.errorOutput || '',
+          item.task.context
+        );
+        setInCache(debugCache, item.cacheKey, normalized);
+        outcomes.set(item.task.id, {
+          id: item.task.id,
+          type: 'debug',
+          debugResult: normalized,
+          cached: false,
+        });
+      } else {
+        const text = await executeSingleExplainRequest(item.task.code, item.task.question);
+        setInCache(explainCache, item.cacheKey, text);
+        outcomes.set(item.task.id, {
+          id: item.task.id,
+          type: 'explain',
+          explanation: text,
+          cached: false,
+        });
+      }
+    }
+    return tasks.map((t) => outcomes.get(t.id)!);
   }
 
   for (let i = 0; i < misses.length; i += MAX_BATCH_SIZE) {
@@ -745,6 +1139,37 @@ export async function requestAIDebugStream(
   };
 
   const runStream = async (): Promise<AIDebugResult> => {
+    const strategy = resolveCurrentGeminiStrategy();
+    const credential = getDirectCredentialOrThrow(strategy);
+
+    if (credential) {
+      const prompt = buildDirectDebugPrompt(code, errorOutput, options?.context);
+      const rawFinal = await executeDirectGeminiStream({
+        credential,
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        systemInstruction:
+          'Bạn là chuyên gia gỡ lỗi Python hàng đầu của Pydroid 3 Web. Luôn trả lời đúng định dạng các thẻ <<<ERRORTYPE>>>... bằng tiếng Việt.',
+        temperature: 0.2,
+        signal: options?.signal,
+        onDelta: (_delta, accumulated) => {
+          const parsedPartial = parseTaggedDebugOutput(accumulated, '');
+          if (
+            parsedPartial.errorType ||
+            parsedPartial.summary ||
+            parsedPartial.explanation ||
+            parsedPartial.fixedCode
+          ) {
+            emitPartial(normalizeDebugResult(parsedPartial, '', true));
+          }
+        },
+      });
+      const parsedFinal = parseTaggedDebugOutput(rawFinal, code);
+      const normalizedFinal = normalizeDebugResult(parsedFinal, code);
+      setInCache(debugCache, cacheKey, normalizedFinal);
+      emitPartial(normalizedFinal);
+      return normalizedFinal;
+    }
+
     const headers = getAuthHeaders();
     headers['Accept'] = 'text/event-stream';
 
@@ -871,6 +1296,25 @@ export async function requestAIExplainStream(
     }
   }
 
+  const strategy = resolveCurrentGeminiStrategy();
+  const credential = getDirectCredentialOrThrow(strategy);
+  if (credential) {
+    const prompt = buildDirectExplainPrompt(code, options?.question);
+    const explanation = await executeDirectGeminiStream({
+      credential,
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      systemInstruction:
+        'Bạn là giảng viên Python chuyên nghiệp của Pydroid 3 Web. Hãy giải thích rõ ràng, có cấu trúc, dễ đọc trên điện thoại bằng tiếng Việt.',
+      temperature: 0.3,
+      signal: options?.signal,
+      onDelta: (_delta, accumulated) => {
+        onChunk(accumulated);
+      },
+    });
+    setInCache(explainCache, cacheKey, explanation);
+    return explanation;
+  }
+
   const headers = getAuthHeaders();
   headers['Accept'] = 'text/event-stream';
 
@@ -933,6 +1377,21 @@ export async function requestAIChat(
   messages: { role: 'user' | 'assistant'; content: string }[],
   currentCode?: string
 ): Promise<string> {
+  const strategy = resolveCurrentGeminiStrategy();
+  const credential = getDirectCredentialOrThrow(strategy);
+  if (credential) {
+    const contents = normalizeDirectChatContents(messages);
+    if (contents.length === 0) {
+      return 'Xin chào! Tôi có thể giúp gì cho bạn về lập trình Python?';
+    }
+    return await executeDirectGeminiGenerate({
+      credential,
+      contents,
+      systemInstruction: buildDirectChatSystemInstruction(currentCode),
+      temperature: 0.65,
+    });
+  }
+
   let response: Response;
   try {
     response = await fetch(getApiUrl('/api/gemini/chat'), {
@@ -955,8 +1414,7 @@ export async function requestAIChat(
 
 /**
  * AI Chat Streaming Assistant
- * Proxied via Server-Sent Events (SSE) from server route /api/gemini/chat
- * Includes connect timeout, JSON fallback, and automatic retry on transient cold-start/5xx failures.
+ * Uses direct Gemini REST (Google OAuth / API Key) or Server-Sent Events via /api/gemini/chat
  */
 export async function requestAIChatStream(
   messages: { role: 'user' | 'assistant'; content: string }[],
@@ -967,6 +1425,32 @@ export async function requestAIChatStream(
     onStatus?: (message: string) => void;
   }
 ): Promise<string> {
+  const strategy = resolveCurrentGeminiStrategy();
+  const credential = getDirectCredentialOrThrow(strategy);
+  if (credential) {
+    const contents = normalizeDirectChatContents(messages);
+    if (contents.length === 0) {
+      const greeting = 'Xin chào! Tôi có thể giúp gì cho bạn về lập trình Python?';
+      onChunk(greeting);
+      return greeting;
+    }
+    options?.onStatus?.(
+      credential.type === 'oauth'
+        ? 'Đang kết nối Gemini AI bằng tài khoản Google...'
+        : 'Đang kết nối trực tiếp tới Gemini AI...'
+    );
+    return await executeDirectGeminiStream({
+      credential,
+      contents,
+      systemInstruction: buildDirectChatSystemInstruction(currentCode),
+      temperature: 0.65,
+      signal: options?.signal,
+      onDelta: (delta) => {
+        onChunk(delta);
+      },
+    });
+  }
+
   let lastError: any = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     let emittedAny = false;
@@ -1072,6 +1556,8 @@ export async function requestAIChatStream(
       const isAuthOrQuota =
         msg.includes('API Key') ||
         msg.includes('Khóa') ||
+        msg.includes('GOOGLE_AI_REAUTH_REQUIRED') ||
+        msg.includes('AI_AUTH_REQUIRED') ||
         msg.includes('PERMISSION_DENIED') ||
         msg.includes('429') ||
         msg.includes('RESOURCE_EXHAUSTED') ||

@@ -44,6 +44,8 @@ import {
   ensureUserProfileDoc,
   firebaseSignOut,
   formatFirestoreUiError,
+  getGoogleOAuthAccessToken,
+  hasGoogleProviderSignedIn,
   hasPendingApkAuth,
   listCloudLessons,
   listCloudNotes,
@@ -52,6 +54,7 @@ import {
   pollPendingApkAuth,
   refreshFirebaseUser,
   registerWithEmailPassword,
+  requestGoogleAiAuthorization,
   resendUserEmailVerification,
   saveCloudLesson,
   saveCloudNote,
@@ -62,6 +65,7 @@ import {
   signInWithEmailPassword,
   signInWithGoogleAccount,
   submitManualApkAuthCode,
+  subscribeGoogleAiTokenStatus,
   syncAllTabsAndSettingsToCloud,
 } from '../services/firebaseService';
 import { getSavedGeminiApiKey } from '../services/geminiService';
@@ -240,10 +244,21 @@ export const FirebaseCloudModal: React.FC<FirebaseCloudModalProps> = ({
   // Server URL config state
   const [serverInput, setServerInput] = useState(() => getCustomServerUrl());
   const [testingServer, setTestingServer] = useState(false);
+  const [hasGoogleAiToken, setHasGoogleAiToken] = useState<boolean>(() =>
+    Boolean(getGoogleOAuthAccessToken())
+  );
 
   const isSignedInAndVerified = Boolean(user && user.emailVerified);
+  const isGoogleUser = hasGoogleProviderSignedIn(user);
   const isApkEnv = shouldUseApkBrowserAuth();
   const savedGeminiKey = getSavedGeminiApiKey();
+
+  useEffect(() => {
+    setHasGoogleAiToken(Boolean(getGoogleOAuthAccessToken()));
+    return subscribeGoogleAiTokenStatus(() => {
+      setHasGoogleAiToken(Boolean(getGoogleOAuthAccessToken()));
+    });
+  }, []);
 
   const loadAllCloudData = useCallback(async () => {
     if (!user || !user.emailVerified) return;
@@ -327,17 +342,50 @@ export const FirebaseCloudModal: React.FC<FirebaseCloudModalProps> = ({
         switchAccount,
         onProgress: (msg) => setBusyMessage(msg),
       });
+      onCheckAiStatus();
       if (signedUser) {
         setAwaitingApkReturn(false);
+        const tokenActive = Boolean(getGoogleOAuthAccessToken());
         setStatusNotice({
           type: 'success',
-          text: `Đã đăng nhập Google: ${signedUser.email || signedUser.displayName}`,
+          text: tokenActive
+            ? `Đã đăng nhập Google: ${signedUser.email || signedUser.displayName}. Gemini AI đã sẵn sàng!`
+            : `Đã đăng nhập Google: ${signedUser.email || signedUser.displayName}. Bấm "Cấp quyền Gemini AI" nếu muốn dùng AI trực tiếp bằng tài khoản Google.`,
         });
-      } else if (isApkEnv) {
+      } else if (isApkEnv && hasPendingApkAuth()) {
         setAwaitingApkReturn(true);
         setStatusNotice({
           type: 'info',
           text: 'Trình duyệt đã mở. Hoàn tất đăng nhập Google để tự động quay lại ứng dụng.',
+        });
+      }
+    } catch (err) {
+      setStatusNotice({
+        type: 'error',
+        text: formatFirebaseAuthError(err),
+      });
+    } finally {
+      setAuthBusy(false);
+      setBusyMessage(null);
+    }
+  };
+
+  const handleAuthorizeGoogleAi = async () => {
+    setAuthBusy(true);
+    setStatusNotice(null);
+    setBusyMessage('Đang kích hoạt quyền gọi Gemini AI qua tài khoản Google...');
+    try {
+      const token = await requestGoogleAiAuthorization();
+      onCheckAiStatus();
+      if (token) {
+        setStatusNotice({
+          type: 'success',
+          text: 'Đã kết nối Gemini AI thành công với tài khoản Google của bạn!',
+        });
+      } else {
+        setStatusNotice({
+          type: 'info',
+          text: 'Chưa nhận được quyền OAuth Google AI. Bạn có thể thử lại hoặc nhập Khóa Gemini API cá nhân.',
         });
       }
     } catch (err) {
@@ -887,7 +935,24 @@ export const FirebaseCloudModal: React.FC<FirebaseCloudModalProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center space-x-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {isGoogleUser && (
+                    hasGoogleAiToken ? (
+                      <span className="px-2.5 py-1.5 rounded-lg bg-emerald-950/50 border border-emerald-500/40 text-emerald-300 text-xs flex items-center space-x-1 font-medium">
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>Google AI Sẵn sàng</span>
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => void handleAuthorizeGoogleAi()}
+                        disabled={authBusy}
+                        className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center space-x-1 transition disabled:opacity-60"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Cấp quyền Gemini AI</span>
+                      </button>
+                    )
+                  )}
                   {isSignedInAndVerified && (
                     <button
                       onClick={() => void loadAllCloudData()}
@@ -1660,16 +1725,77 @@ export const FirebaseCloudModal: React.FC<FirebaseCloudModalProps> = ({
           {/* TAB 4: GEMINI API KEY & APK SETTINGS */}
           {activeTab === 'settings' && (
             <div className="space-y-4">
+              {/* Google Account Gemini AI Card (Google Play Mode) */}
+              <div className="p-4 rounded-xl bg-[#191e2c] border border-sky-500/35 space-y-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex-1 min-w-[200px]">
+                    <h3 className="text-xs font-bold text-white flex items-center space-x-1.5">
+                      <Sparkles className="w-4 h-4 text-sky-400" />
+                      <span>Gemini AI bằng Tài khoản Google (Chuẩn Google Play)</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                      Người dùng APK đăng nhập Google trực tiếp trên thiết bị và gọi Gemini AI bằng chính tài khoản Google của mình, không cần máy chủ Backend trung gian.
+                    </p>
+                    <p className="text-[11px] mt-1">
+                      Trạng thái Google AI:{' '}
+                      <span
+                        className={
+                          isGoogleUser && hasGoogleAiToken
+                            ? 'text-emerald-300 font-semibold'
+                            : isGoogleUser
+                            ? 'text-amber-300 font-semibold'
+                            : 'text-slate-400'
+                        }
+                      >
+                        {isGoogleUser && hasGoogleAiToken
+                          ? `Đã kích hoạt (${user?.email || 'Google Account'})`
+                          : isGoogleUser
+                          ? 'Đã đăng nhập Google — cần kích hoạt lại quyền AI cho phiên này'
+                          : 'Chưa đăng nhập Google'}
+                      </span>
+                    </p>
+                  </div>
+
+                  <div className="flex items-center space-x-1.5 shrink-0">
+                    {!user ? (
+                      <button
+                        onClick={() => void handleGoogleSignIn(false)}
+                        disabled={authBusy}
+                        className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs"
+                      >
+                        Đăng nhập Google
+                      </button>
+                    ) : isGoogleUser ? (
+                      <button
+                        onClick={() => void handleAuthorizeGoogleAi()}
+                        disabled={authBusy}
+                        className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs"
+                      >
+                        {hasGoogleAiToken ? 'Làm mới quyền AI' : 'Cấp quyền Gemini AI'}
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => void handleGoogleSignIn(true)}
+                        disabled={authBusy}
+                        className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs"
+                      >
+                        Đổi sang Google
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               {/* Gemini API Key Status Card */}
               <div className="p-4 rounded-xl bg-[#191e2c] border border-amber-500/35 space-y-3">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h3 className="text-xs font-bold text-white flex items-center space-x-1.5">
                       <Key className="w-4 h-4 text-amber-400" />
-                      <span>Khóa Gemini API cá nhân (Lưu an toàn trong trình duyệt)</span>
+                      <span>Khóa Gemini API cá nhân (Tùy chọn • Lưu localStorage)</span>
                     </h3>
                     <p className="text-[11px] text-slate-400 mt-1">
-                      Trạng thái máy chủ AI:{' '}
+                      Trạng thái Trợ lý AI:{' '}
                       <span
                         className={
                           aiStatus === 'online'
@@ -1685,7 +1811,7 @@ export const FirebaseCloudModal: React.FC<FirebaseCloudModalProps> = ({
                       <span className="font-mono text-amber-300">
                         {savedGeminiKey
                           ? `${savedGeminiKey.slice(0, 6)}...${savedGeminiKey.slice(-4)} (Đã lưu localStorage)`
-                          : 'Chưa nhập khóa cá nhân (đang dùng khóa hệ thống nếu có)'}
+                          : 'Chưa nhập khóa cá nhân'}
                       </span>
                     </p>
                   </div>
@@ -1710,13 +1836,13 @@ export const FirebaseCloudModal: React.FC<FirebaseCloudModalProps> = ({
                 </div>
               </div>
 
-              {/* Custom Backend Server URL (APK / CPython) */}
+              {/* Optional Custom Backend Server URL (CPython 3.10 Linux Server on APK) */}
               {isMobileOrApk() && (
                 <div className="p-4 rounded-xl bg-[#191e2c] border border-sky-700/50 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-sky-300 flex items-center space-x-1.5">
                       <Server className="w-4 h-4" />
-                      <span>URL Máy Chủ Backend (CPython &amp; Gemini Proxy cho APK)</span>
+                      <span>Máy Chủ CPython 3.10 Tùy Chọn (Không bắt buộc cho AI)</span>
                     </span>
                     {getCustomServerUrl() && (
                       <button
@@ -1732,7 +1858,8 @@ export const FirebaseCloudModal: React.FC<FirebaseCloudModalProps> = ({
                     )}
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    Đang kết nối: <code className="text-sky-300">{getApiBaseUrl()}</code>
+                    Đăng nhập Google, Pyodide WASM và Gemini AI đã chạy trực tiếp trên APK. Chỉ cần nhập URL nếu muốn chạy thêm CPython Linux từ xa:{' '}
+                    <code className="text-sky-300">{getCustomServerUrl() || getApiBaseUrl()}</code>
                   </div>
                   <div className="flex items-center space-x-2">
                     <input

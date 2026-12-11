@@ -12,6 +12,7 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   User,
 } from 'firebase/auth';
 import {
@@ -30,7 +31,7 @@ import {
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
-import { Capacitor, PluginListenerHandle } from '@capacitor/core';
+import { Capacitor, PluginListenerHandle, registerPlugin } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -55,20 +56,108 @@ import {
   validateNoteInput,
   validatePythonProjectInput,
 } from '../utils/cloudValidation';
+import { GEMINI_OAUTH_SCOPES } from '../utils/geminiDirect';
+
+// =============================================================================
+// Native Android Google Auth Capacitor Plugin Bridge (No Backend Required)
+// =============================================================================
+interface NativeGoogleAuthSignInResult {
+  idToken: string;
+  accessToken?: string;
+  email?: string;
+  displayName?: string;
+  photoUrl?: string;
+  scopeError?: string;
+}
+
+interface NativeGoogleAuthPlugin {
+  signIn(options: {
+    webClientId: string;
+    switchAccount?: boolean;
+    scopes?: string[];
+  }): Promise<NativeGoogleAuthSignInResult>;
+  authorizeScopes(options: { scopes: string[] }): Promise<{ accessToken?: string }>;
+  signOut(): Promise<void>;
+}
+
+const NativeGoogleAuth = registerPlugin<NativeGoogleAuthPlugin>('NativeGoogleAuth');
 
 // =============================================================================
 // Firebase Initialization (Always pass firebaseConfig.firestoreDatabaseId!)
 // =============================================================================
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const firestoreDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = firestoreDbId ? getFirestore(app, firestoreDbId) : getFirestore(app);
 
-// GoogleAuthProvider uses only default identity scopes (profile + email).
-// Google Drive API and Drive scopes have been completely removed.
+// GoogleAuthProvider includes identity + Gemini AI OAuth scope for user-account AI calls.
 const googleProvider = new GoogleAuthProvider();
+for (const scope of GEMINI_OAUTH_SCOPES) {
+  googleProvider.addScope(scope);
+}
 googleProvider.setCustomParameters({
   prompt: 'select_account',
 });
+
+// Strictly in-memory Google OAuth access token (never persisted to localStorage/sessionStorage)
+let cachedGoogleAccessToken: string | null = null;
+let cachedGoogleAccessTokenExpiresAt = 0;
+const googleAiTokenListeners = new Set<() => void>();
+
+function notifyGoogleAiTokenListeners(): void {
+  for (const listener of googleAiTokenListeners) {
+    try {
+      listener();
+    } catch {}
+  }
+}
+
+export function setInMemoryGoogleAccessToken(
+  token: string | null | undefined,
+  expiresInSec = 3300
+): void {
+  const clean = typeof token === 'string' ? token.trim() : '';
+  if (clean) {
+    cachedGoogleAccessToken = clean;
+    cachedGoogleAccessTokenExpiresAt = Date.now() + expiresInSec * 1000;
+  } else {
+    cachedGoogleAccessToken = null;
+    cachedGoogleAccessTokenExpiresAt = 0;
+  }
+  notifyGoogleAiTokenListeners();
+}
+
+export function getGoogleOAuthAccessToken(): string | null {
+  if (!cachedGoogleAccessToken) return null;
+  if (cachedGoogleAccessTokenExpiresAt && Date.now() > cachedGoogleAccessTokenExpiresAt) {
+    cachedGoogleAccessToken = null;
+    cachedGoogleAccessTokenExpiresAt = 0;
+    notifyGoogleAiTokenListeners();
+    return null;
+  }
+  return cachedGoogleAccessToken;
+}
+
+export function clearGoogleOAuthAccessToken(): void {
+  if (cachedGoogleAccessToken !== null || cachedGoogleAccessTokenExpiresAt !== 0) {
+    cachedGoogleAccessToken = null;
+    cachedGoogleAccessTokenExpiresAt = 0;
+    notifyGoogleAiTokenListeners();
+  }
+}
+
+export function subscribeGoogleAiTokenStatus(listener: () => void): () => void {
+  googleAiTokenListeners.add(listener);
+  return () => {
+    googleAiTokenListeners.delete(listener);
+  };
+}
+
+export function hasGoogleProviderSignedIn(user?: User | null): boolean {
+  const target = user !== undefined ? user : auth.currentUser;
+  if (!target) return false;
+  return Boolean(target.providerData?.some((p) => p.providerId === 'google.com'));
+}
 
 // Startup Firestore connection validation
 async function testConnection() {
@@ -257,6 +346,9 @@ async function claimApkHandoff(params: {
     data.accessToken || null
   );
   const userCred = await signInWithCredential(auth, cred);
+  if (data.accessToken) {
+    setInMemoryGoogleAccessToken(data.accessToken);
+  }
 
   apkEventHandler?.({
     type: 'success',
@@ -299,14 +391,26 @@ export const initFirebaseAuth = (
 ): (() => void) => {
   let active = true;
 
-  if (!shouldUseApkBrowserAuth()) {
-    getRedirectResult(auth).catch((err) => {
-      console.warn('Firebase redirect sign-in check failed:', err);
-    });
+  if (!isNativeCapacitor()) {
+    getRedirectResult(auth)
+      .then((result) => {
+        if (result) {
+          const cred = GoogleAuthProvider.credentialFromResult(result);
+          if (cred?.accessToken) {
+            setInMemoryGoogleAccessToken(cred.accessToken);
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn('Firebase redirect sign-in check failed:', err);
+      });
   }
 
   const unsubAuth = onAuthStateChanged(auth, (user) => {
     if (!active) return;
+    if (!user) {
+      clearGoogleOAuthAccessToken();
+    }
     onChange({ authReady: true, user });
   });
 
@@ -373,6 +477,36 @@ export const initFirebaseAuth = (
   };
 };
 
+function mapNativeGoogleAuthError(err: any): Error {
+  const raw = err?.message || String(err || '');
+  if (raw.includes('CANCELLED:')) {
+    const cleanErr: any = new Error('Bạn đã hủy đăng nhập Google.');
+    cleanErr.code = 'auth/popup-closed-by-user';
+    return cleanErr;
+  }
+  if (raw.includes('DEVELOPER_ERROR:')) {
+    const cleanErr: any = new Error(raw.replace('DEVELOPER_ERROR:', '').trim());
+    cleanErr.code = 'apk/developer-error';
+    return cleanErr;
+  }
+  if (raw.includes('NETWORK_ERROR:')) {
+    const cleanErr: any = new Error(raw.replace('NETWORK_ERROR:', '').trim());
+    cleanErr.code = 'auth/network-request-failed';
+    return cleanErr;
+  }
+  return err instanceof Error ? err : new Error(raw);
+}
+
+function isNativePluginUnimplemented(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || err || '');
+  return (
+    code === 'UNIMPLEMENTED' ||
+    msg.includes('not implemented') ||
+    msg.includes('UNIMPLEMENTED')
+  );
+}
+
 export const signInWithGoogleAccount = async (
   options: {
     switchAccount?: boolean;
@@ -383,52 +517,82 @@ export const signInWithGoogleAccount = async (
   if (options.switchAccount) {
     pendingApkAuthState = null;
     pendingApkBackendBase = null;
+    clearGoogleOAuthAccessToken();
     await auth.signOut().catch(() => {});
   }
 
-  if (shouldUseApkBrowserAuth()) {
-    if (!hasReachablePublicBackendOnApk()) {
-      const err: any = new Error(
-        'APK_BACKEND_REQUIRED: Bản APK cần URL máy chủ Backend công khai để mở trang đăng nhập Google qua trình duyệt ngoài.'
-      );
-      err.code = 'APK_BACKEND_REQUIRED';
-      throw err;
+  // Primary Android APK path: Native Google Sign-In directly inside the app (no private backend required)
+  if (isNativeCapacitor()) {
+    const webClientId = (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
+    if (!webClientId) {
+      throw new Error('Thiếu cấu hình oAuthClientId trong firebase-applet-config.json.');
     }
 
-    const baseUrl = getApiBaseUrl();
-    if (!options.bypassWakeCheck) {
-      options.onProgress?.(`Đang kết nối tới máy chủ ${baseUrl}...`);
-      const wake = await wakeBackendServer(baseUrl, {
-        timeoutMs: 60000,
-        onProgress: options.onProgress,
+    try {
+      options.onProgress?.('Đang mở đăng nhập Google trên thiết bị...');
+      const nativeRes = await NativeGoogleAuth.signIn({
+        webClientId,
+        switchAccount: !!options.switchAccount,
+        scopes: [...GEMINI_OAUTH_SCOPES],
       });
-      if (!wake.ok) {
+
+      const cred = GoogleAuthProvider.credential(
+        nativeRes.idToken || null,
+        nativeRes.accessToken || null
+      );
+      const userCred = await signInWithCredential(auth, cred);
+      if (nativeRes.accessToken) {
+        setInMemoryGoogleAccessToken(nativeRes.accessToken);
+      }
+      return userCred.user;
+    } catch (nativeErr: any) {
+      if (!isNativePluginUnimplemented(nativeErr)) {
+        throw mapNativeGoogleAuthError(nativeErr);
+      }
+
+      // Legacy APK fallback: only use Chrome Custom Tabs handoff if a public custom backend exists
+      if (!hasReachablePublicBackendOnApk()) {
         const err: any = new Error(
-          `Không thể kết nối tới máy chủ (${baseUrl}): ${wake.errorDetail}.`
+          'Bản APK hiện tại chưa có plugin NativeGoogleAuth mới. Vui lòng build lại APK mới từ GitHub Actions (hoặc nhập URL máy chủ tùy chỉnh) để đăng nhập Google.'
         );
-        err.code = 'APK_BACKEND_UNREACHABLE';
+        err.code = 'apk/plugin-update-required';
         throw err;
       }
-    }
 
-    const state = generateRandomState();
-    pendingApkAuthState = state;
-    pendingApkBackendBase = baseUrl;
+      const baseUrl = getApiBaseUrl();
+      if (!options.bypassWakeCheck) {
+        options.onProgress?.(`Đang kết nối tới máy chủ ${baseUrl}...`);
+        const wake = await wakeBackendServer(baseUrl, {
+          timeoutMs: 60000,
+          onProgress: options.onProgress,
+        });
+        if (!wake.ok) {
+          const err: any = new Error(
+            `Không thể kết nối tới máy chủ (${baseUrl}): ${wake.errorDetail}.`
+          );
+          err.code = 'APK_BACKEND_UNREACHABLE';
+          throw err;
+        }
+      }
 
-    const switchFlag = options.switchAccount ? '&switch=1' : '';
-    const authBridgeUrl = `${baseUrl}/?apk_auth=1&state=${encodeURIComponent(state)}&scheme=${encodeURIComponent('org.pydroid3.web')}${switchFlag}`;
+      const state = generateRandomState();
+      pendingApkAuthState = state;
+      pendingApkBackendBase = baseUrl;
 
-    if (isNativeCapacitor()) {
+      const switchFlag = options.switchAccount ? '&switch=1' : '';
+      const authBridgeUrl = `${baseUrl}/?apk_auth=1&state=${encodeURIComponent(state)}&scheme=${encodeURIComponent('org.pydroid3.web')}${switchFlag}`;
       await Browser.open({ url: authBridgeUrl });
-    } else {
-      window.open(authBridgeUrl, '_blank', 'noopener,noreferrer');
+      return null;
     }
-    return null;
   }
 
   try {
     googleProvider.setCustomParameters({ prompt: 'select_account' });
     const result = await signInWithPopup(auth, googleProvider);
+    const cred = GoogleAuthProvider.credentialFromResult(result);
+    if (cred?.accessToken) {
+      setInMemoryGoogleAccessToken(cred.accessToken);
+    }
     return result.user;
   } catch (error: any) {
     const code = error?.code || '';
@@ -440,6 +604,44 @@ export const signInWithGoogleAccount = async (
       return null;
     }
     throw error;
+  }
+};
+
+export const requestGoogleAiAuthorization = async (): Promise<string | null> => {
+  if (isNativeCapacitor()) {
+    try {
+      const res = await NativeGoogleAuth.authorizeScopes({
+        scopes: [...GEMINI_OAUTH_SCOPES],
+      });
+      if (res?.accessToken) {
+        setInMemoryGoogleAccessToken(res.accessToken);
+        return res.accessToken;
+      }
+      return null;
+    } catch (err: any) {
+      if (isNativePluginUnimplemented(err)) {
+        throw new Error(
+          'Phiên bản APK này chưa hỗ trợ cấp quyền Gemini AI trực tiếp. Hãy cập nhật bản APK mới hoặc nhập Khóa Gemini API.'
+        );
+      }
+      throw mapNativeGoogleAuthError(err);
+    }
+  }
+
+  googleProvider.setCustomParameters({ prompt: 'consent' });
+  try {
+    const result =
+      auth.currentUser && hasGoogleProviderSignedIn(auth.currentUser)
+        ? await reauthenticateWithPopup(auth.currentUser, googleProvider)
+        : await signInWithPopup(auth, googleProvider);
+    const cred = GoogleAuthProvider.credentialFromResult(result);
+    if (cred?.accessToken) {
+      setInMemoryGoogleAccessToken(cred.accessToken);
+      return cred.accessToken;
+    }
+    return null;
+  } finally {
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
   }
 };
 
@@ -492,6 +694,10 @@ export const firebaseSignOut = async (): Promise<void> => {
   pendingApkAuthState = null;
   pendingApkBackendBase = null;
   ensuredProfileUids.clear();
+  clearGoogleOAuthAccessToken();
+  if (isNativeCapacitor()) {
+    await NativeGoogleAuth.signOut().catch(() => {});
+  }
   await auth.signOut();
 };
 

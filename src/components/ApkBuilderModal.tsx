@@ -539,6 +539,15 @@ export const ApkBuilderModal: React.FC<ApkBuilderModalProps> = ({
                     </div>
                   </div>
 
+                  <div className="p-2.5 rounded-lg bg-sky-950/35 border border-sky-500/40 text-xs">
+                    <div className="font-semibold text-sky-300">
+                      🔑 Lưu ý phát hành Google Play (Đăng nhập Google &amp; Gemini AI):
+                    </div>
+                    <p className="text-slate-300 text-[11px] mt-0.5 leading-relaxed">
+                      Bản APK đã tích hợp sẵn <code className="text-sky-200 font-mono">NativeGoogleAuth</code> để đăng nhập Google trực tiếp không cần máy chủ trung gian. Khi phát hành trên Google Play, hãy thêm ứng dụng Android <code className="text-amber-200 font-mono">org.pydroid3.web</code> cùng mã <strong>SHA-1</strong> (lấy từ Play App Signing &amp; log <code className="text-sky-200 font-mono">signingReport</code> trên GitHub Actions) vào <strong>Firebase Console → Project Settings</strong>.
+                    </p>
+                  </div>
+
                   <div className="text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
                     <span className="text-slate-300 font-semibold">Gói phụ thuộc tự động:</span>
                     {detectedRequirements.map((pkg) => (
