@@ -55,10 +55,9 @@ interface DrawerMenuProps {
   onOpenApk: () => void;
   onOpenSyntaxColor: () => void;
   onOpenApiKeySettings?: () => void;
-  onOpenGoogleWorkspace?: () => void;
+  onOpenFirebaseCloud?: () => void;
   onSwitchGoogleAccount?: () => void;
-  googleUser?: User | null;
-  hasGoogleToken?: boolean;
+  firebaseUser?: User | null;
   onServerUrlChanged?: () => void;
   fontSize: number;
   onChangeFontSize: (delta: number) => void;
@@ -82,10 +81,9 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
   onOpenApk,
   onOpenSyntaxColor,
   onOpenApiKeySettings,
-  onOpenGoogleWorkspace,
+  onOpenFirebaseCloud,
   onSwitchGoogleAccount,
-  googleUser,
-  hasGoogleToken = false,
+  firebaseUser,
   onServerUrlChanged,
   fontSize,
   onChangeFontSize,
@@ -269,7 +267,7 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
 
   if (!isOpen) return null;
 
-  const isGoogleConnected = !!(googleUser && hasGoogleToken);
+  const isCloudConnected = !!firebaseUser;
 
   return (
     <div
@@ -321,22 +319,22 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
 
           {/* Drawer Body — Ordered strictly per user layout */}
           <div className="p-3 space-y-3 flex-1">
-            {/* 1. Đăng nhập tài khoản Google */}
-            {(onOpenGoogleWorkspace || onSwitchGoogleAccount) && (
+            {/* 1. Tài khoản Firebase & Lưu trữ Đám mây */}
+            {(onOpenFirebaseCloud || onSwitchGoogleAccount) && (
               <div className="rounded-2xl bg-gradient-to-r from-[#0d213a] via-[#0a1426] to-[#080d18] border border-cyan-500/40 shadow-[0_4px_18px_rgba(56,189,248,0.14)] overflow-hidden">
-                {onOpenGoogleWorkspace && (
+                {onOpenFirebaseCloud && (
                   <button
                     onClick={() => {
-                      onOpenGoogleWorkspace();
+                      onOpenFirebaseCloud();
                       onClose();
                     }}
                     className="w-full text-left px-3 py-2.5 hover:bg-cyan-500/10 flex items-center justify-between gap-2.5 transition"
                   >
                     <div className="flex items-center space-x-3 min-w-0">
-                      {googleUser?.photoURL ? (
+                      {firebaseUser?.photoURL ? (
                         <img
-                          src={googleUser.photoURL}
-                          alt="Google"
+                          src={firebaseUser.photoURL}
+                          alt="Firebase Avatar"
                           className="w-10 h-10 rounded-xl object-cover border border-cyan-400/60 shrink-0"
                           referrerPolicy="no-referrer"
                         />
@@ -347,14 +345,14 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
                       )}
                       <div className="min-w-0">
                         <div className="text-[13px] font-bold text-slate-50 truncate">
-                          {googleUser
-                            ? googleUser.displayName || googleUser.email || 'Tài khoản Google'
-                            : 'Đăng nhập tài khoản Google'}
+                          {firebaseUser
+                            ? firebaseUser.displayName || firebaseUser.email || 'Tài khoản Firebase'
+                            : 'Đăng nhập Firebase (Google / Email)'}
                         </div>
                         <div className="text-[11px] text-cyan-300/90 truncate">
-                          {isGoogleConnected
-                            ? googleUser?.email || 'Đã kết nối Drive & Đồng bộ'
-                            : 'Google Drive, Ghi chú & Đồng bộ APK'}
+                          {isCloudConnected
+                            ? firebaseUser?.email || 'Cloud Firestore: Dự án, Bài giảng & Ghi chú'
+                            : 'Dự án .py, Lịch sử bài giảng & Ghi chú'}
                         </div>
                       </div>
                     </div>
@@ -373,9 +371,9 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
                     >
                       <UserCheck className="w-3.5 h-3.5 text-emerald-300" />
                       <span>
-                        {googleUser
-                          ? 'Đổi / Đăng nhập tài khoản Google khác'
-                          : 'Chọn tài khoản Google để đăng nhập'}
+                        {firebaseUser
+                          ? 'Đổi tài khoản Google khác'
+                          : 'Đăng nhập nhanh bằng Google'}
                       </span>
                     </button>
                   </div>
@@ -383,7 +381,7 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
               </div>
             )}
 
-            {/* 2. Tab Máy chủ tùy chỉnh (Đã gỡ nút đăng nhập Google ra khỏi tab này) */}
+            {/* 2. Tab Máy chủ tùy chỉnh */}
             <div>
               <div className="text-[10.5px] font-bold text-cyan-300/80 uppercase tracking-wider px-1.5 mb-1.5 flex items-center justify-between">
                 <span>Máy Chủ Tùy Chỉnh</span>

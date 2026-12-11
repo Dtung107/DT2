@@ -10,15 +10,12 @@ import {
 } from 'firebase/auth';
 import { CheckCircle2, AlertTriangle, Copy, ExternalLink, RefreshCw, Smartphone } from 'lucide-react';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { SCOPES } from '../services/googleWorkspaceService';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 
+// Default GoogleAuthProvider (identity only; Google Drive scopes removed)
 const provider = new GoogleAuthProvider();
-for (const scope of SCOPES) {
-  provider.addScope(scope);
-}
 provider.setCustomParameters({ prompt: 'select_account' });
 
 export const ApkGoogleAuthBridge: React.FC = () => {
@@ -41,8 +38,8 @@ export const ApkGoogleAuthBridge: React.FC = () => {
   const finalizeCredential = async (result: UserCredential) => {
     setStatus('completing');
     const cred = GoogleAuthProvider.credentialFromResult(result);
-    if (!cred?.accessToken) {
-      throw new Error('Không nhận được mã truy cập Google Drive từ phiên đăng nhập.');
+    if (!cred?.idToken && !cred?.accessToken) {
+      throw new Error('Không nhận được mã xác thực Firebase từ phiên đăng nhập Google.');
     }
 
     const res = await fetch('/api/apk-auth/handoff', {
@@ -146,9 +143,9 @@ export const ApkGoogleAuthBridge: React.FC = () => {
             <Smartphone className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="font-bold text-base text-white">Đăng nhập Google cho Pydroid 3 APK</h1>
+            <h1 className="font-bold text-base text-white">Đăng nhập Firebase cho Pydroid 3 APK</h1>
             <p className="text-xs text-slate-400">
-              Xác thực an toàn qua Chrome và trả quyền Google Drive về ứng dụng
+              Xác thực an toàn qua Chrome và trả phiên Firebase Auth về ứng dụng
             </p>
           </div>
         </div>
@@ -193,7 +190,7 @@ export const ApkGoogleAuthBridge: React.FC = () => {
         ) : (
           <div className="space-y-4">
             <p className="text-xs text-slate-300 leading-relaxed">
-              Bấm nút bên dưới để chọn tài khoản Google và cấp quyền truy cập <strong>Google Drive</strong> cho ứng dụng Pydroid 3 Web trên điện thoại của bạn.
+              Bấm nút bên dưới để chọn tài khoản Google và đồng bộ dự án Python, bài giảng &amp; ghi chú trên <strong>Cloud Firestore</strong> cho Pydroid 3 Web.
             </p>
 
             <button

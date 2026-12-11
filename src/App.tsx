@@ -12,7 +12,7 @@ import { SampleCodesModal } from './components/SampleCodesModal';
 import { DrawerMenu } from './components/DrawerMenu';
 import { FileManagerModal } from './components/FileManagerModal';
 import { SettingsApiKeyModal } from './components/SettingsApiKeyModal';
-import { GoogleWorkspaceModal } from './components/GoogleWorkspaceModal';
+import { FirebaseCloudModal } from './components/FirebaseCloudModal';
 import { ApkGoogleAuthBridge } from './components/ApkGoogleAuthBridge';
 import { RamDiagnosticsModal } from './components/RamDiagnosticsModal';
 import { useDebouncedIdeLayout } from './hooks/useDebouncedIdeLayout';
@@ -73,11 +73,13 @@ import {
   clearGeminiAnalysisCache,
 } from './services/geminiService';
 import {
-  initGoogleAuth,
-  getAccessToken,
-  googleSignIn,
-  WorkspaceSyncPayload,
-} from './services/googleWorkspaceService';
+  initFirebaseAuth,
+  signInWithGoogleAccount,
+  saveCloudLesson,
+  formatFirestoreUiError,
+  CloudWorkspaceSettings,
+} from './services/firebaseService';
+import { LessonSource, formatFirebaseAuthError } from './utils/cloudValidation';
 import { User } from 'firebase/auth';
 import { isMobileOrApk, hasCustomServer } from './utils/apiConfig';
 import {
@@ -274,7 +276,10 @@ function MainIDEApp() {
   const [apkModalOpen, setApkModalOpen] = useState(false);
   const [samplesModalOpen, setSamplesModalOpen] = useState(false);
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
-  const [googleModalOpen, setGoogleModalOpen] = useState(false);
+  const [firebaseModalOpen, setFirebaseModalOpen] = useState(false);
+  const [firebaseCloudTab, setFirebaseCloudTab] = useState<
+    'projects' | 'lessons' | 'notes' | 'settings'
+  >('projects');
   const [ramDiagnosticsOpen, setRamDiagnosticsOpen] = useState(false);
 
   const showToast = (msg: string) => {
@@ -284,9 +289,9 @@ function MainIDEApp() {
     }, 2600);
   };
 
-  // Google Account & Workspace Auth state
-  const [googleUser, setGoogleUser] = useState<User | null>(null);
-  const [hasGoogleToken, setHasGoogleToken] = useState(false);
+  // Firebase Auth state
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
 
   // AI Server Status Indicator state (Requirement 9)
   const [aiStatus, setAiStatus] = useState<'online' | 'offline' | 'checking'>('checking');
@@ -306,18 +311,13 @@ function MainIDEApp() {
 
   useEffect(() => {
     handleCheckAiStatus();
-    const unsubscribe = initGoogleAuth(
-      (user, token) => {
-        setGoogleUser(user);
-        setHasGoogleToken(!!token);
-      },
-      (user) => {
-        setGoogleUser(user);
-        setHasGoogleToken(!!getAccessToken());
-      }
-    );
+    const unsubscribe = initFirebaseAuth(({ authReady: ready, user }) => {
+      setAuthReady(ready);
+      setFirebaseUser(user);
+    });
     return () => unsubscribe();
   }, []);
+  void authReady;
 
   // Editor, execution & AI stream abort refs
   const editorRef = useRef<EditorHandle>(null);
@@ -1125,11 +1125,15 @@ function MainIDEApp() {
     return { ok: true, message: msg };
   };
 
-  const handleOpenFileFromDrive = (fileName: string, content: string) => {
+  const handleOpenProjectFromCloud = (fileName: string, content: string) => {
     const existing = files.find((f) => f.name === fileName);
     if (existing) {
       setFiles((prev) =>
-        prev.map((f) => (f.id === existing.id ? { ...f, content, isModified: false } : f))
+        prev.map((f) =>
+          f.id === existing.id
+            ? { ...f, content, isModified: false, sourceType: 'cloud' }
+            : f
+        )
       );
       setActiveFileId(existing.id);
     } else {
@@ -1137,29 +1141,68 @@ function MainIDEApp() {
         id: Date.now().toString(),
         name: fileName,
         content,
+        sourceType: 'cloud',
       };
       setFiles((prev) => [...prev, newFile]);
       setActiveFileId(newFile.id);
     }
     setHighlightLine(undefined);
     requestViewModeChange('editor', { immediate: true });
+    showToast(`Đã mở ${fileName} từ Cloud Firestore`);
   };
 
-  const handleApplySyncedWorkspace = (payload: WorkspaceSyncPayload) => {
-    if (payload.files && payload.files.length > 0) {
-      setFiles(payload.files);
-      const targetId = payload.files.some((f) => f.id === payload.activeFileId)
-        ? payload.activeFileId
-        : payload.files[0].id;
-      setActiveFileId(targetId);
+  const handleApplySyncedSettings = (settings: CloudWorkspaceSettings) => {
+    if (settings.syntaxTheme) setSyntaxTheme(settings.syntaxTheme);
+    if (settings.terminalTheme) setTerminalTheme(normalizeTerminalTheme(settings.terminalTheme));
+    if (settings.shortcuts && settings.shortcuts.length > 0) setShortcuts(settings.shortcuts);
+    if (settings.keySize) setKeySize(settings.keySize);
+    if (typeof settings.fontSize === 'number') setFontSize(settings.fontSize);
+    if (typeof settings.terminalFontSize === 'number') {
+      setTerminalFontSize(settings.terminalFontSize);
     }
-    if (payload.syntaxTheme) setSyntaxTheme(payload.syntaxTheme);
-    if (payload.terminalTheme) setTerminalTheme(normalizeTerminalTheme(payload.terminalTheme));
-    if (payload.shortcuts) setShortcuts(payload.shortcuts);
-    if (payload.keySize) setKeySize(payload.keySize);
-    if (typeof payload.fontSize === 'number') setFontSize(payload.fontSize);
+    if (settings.engine && settings.engine !== engine) {
+      handleChangeEngine(settings.engine);
+    }
     setHighlightLine(undefined);
-    requestViewModeChange('editor', { immediate: true });
+  };
+
+  const handleSaveLessonToCloud = async (lesson: {
+    title: string;
+    topic?: string;
+    source: LessonSource;
+    codeSnippet?: string;
+    content: string;
+  }): Promise<{ ok: boolean; message: string }> => {
+    if (!firebaseUser) {
+      setFirebaseCloudTab('lessons');
+      setFirebaseModalOpen(true);
+      return {
+        ok: false,
+        message: 'Vui lòng đăng nhập Firebase (Google hoặc Email) để lưu lịch sử bài giảng.',
+      };
+    }
+    if (!firebaseUser.emailVerified) {
+      setFirebaseCloudTab('lessons');
+      setFirebaseModalOpen(true);
+      return {
+        ok: false,
+        message: 'Vui lòng xác thực Email trước khi lưu bài giảng vào Cloud Firestore.',
+      };
+    }
+
+    try {
+      await saveCloudLesson(lesson);
+      showToast(`Đã lưu bài giảng "${lesson.title}" vào Cloud Firestore!`);
+      return {
+        ok: true,
+        message: 'Đã lưu bài giảng vào Lịch sử bài giảng trên Cloud Firestore!',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: formatFirestoreUiError(err, 'Không thể lưu bài giảng lên Cloud Firestore.'),
+      };
+    }
   };
 
   // Run Code logic (CPython Native or Pyodide WASM) with rAF-batched Streaming & Multi-input support
@@ -1665,19 +1708,22 @@ function MainIDEApp() {
   };
 
   const handleSwitchGoogleAccount = async () => {
-    showToast('Đang kết nối máy chủ để chọn tài khoản Google...');
+    showToast('Đang mở đăng nhập Google Firebase...');
     try {
-      const res = await googleSignIn({
+      const user = await signInWithGoogleAccount({
         switchAccount: true,
         onProgress: (msg) => showToast(msg),
       });
-      if (res?.accessToken) {
-        showToast(`Đã chuyển sang ${res.user.email || res.user.displayName || 'tài khoản Google mới'}`);
+      if (user) {
+        showToast(`Đã đăng nhập ${user.email || user.displayName || 'tài khoản Firebase'}`);
       } else {
-        setGoogleModalOpen(true);
+        setFirebaseCloudTab('projects');
+        setFirebaseModalOpen(true);
       }
-    } catch {
-      setGoogleModalOpen(true);
+    } catch (err) {
+      showToast(formatFirebaseAuthError(err));
+      setFirebaseCloudTab('projects');
+      setFirebaseModalOpen(true);
     }
   };
 
@@ -1703,9 +1749,11 @@ function MainIDEApp() {
         onOpenAIAssistant={handleOpenAIAssistant}
         onOpenFolderMenu={() => setFileManagerOpen(true)}
         onClearCurrentView={handleClearCurrentView}
-        onOpenGoogleWorkspace={() => setGoogleModalOpen(true)}
-        googleUser={googleUser}
-        hasGoogleToken={hasGoogleToken}
+        onOpenFirebaseCloud={() => {
+          setFirebaseCloudTab('projects');
+          setFirebaseModalOpen(true);
+        }}
+        firebaseUser={firebaseUser}
         onToggleDrawer={() => setDrawerOpen(true)}
         hasError={hasError}
         aiStatus={aiStatus}
@@ -1815,10 +1863,12 @@ function MainIDEApp() {
         onOpenApk={() => setApkModalOpen(true)}
         onOpenSyntaxColor={() => setSyntaxModalOpen(true)}
         onOpenApiKeySettings={() => setApiKeyModalOpen(true)}
-        onOpenGoogleWorkspace={() => setGoogleModalOpen(true)}
+        onOpenFirebaseCloud={() => {
+          setFirebaseCloudTab('projects');
+          setFirebaseModalOpen(true);
+        }}
         onSwitchGoogleAccount={handleSwitchGoogleAccount}
-        googleUser={googleUser}
-        hasGoogleToken={hasGoogleToken}
+        firebaseUser={firebaseUser}
         onServerUrlChanged={() => {
           handleCheckAiStatus();
           resetCPythonWarmState();
@@ -1932,6 +1982,7 @@ function MainIDEApp() {
         onClose={() => setAiAssistantOpen(false)}
         initialTab={aiAssistantTab}
         currentCode={activeFile?.content || ''}
+        activeFileName={activeFile?.name}
         errorOutput={executionResult?.stderr || ''}
         debugResult={aiDebugResult}
         isLoadingDebug={aiLoading}
@@ -1941,6 +1992,11 @@ function MainIDEApp() {
         isLoadingExplain={aiExplaining}
         onAskExplain={(forceRefresh) => handleAskAIExplain(forceRefresh ?? false)}
         onOpenApiKeySettings={() => setApiKeyModalOpen(true)}
+        onSaveLessonToCloud={handleSaveLessonToCloud}
+        onOpenLessonHistory={() => {
+          setFirebaseCloudTab('lessons');
+          setFirebaseModalOpen(true);
+        }}
         onInsertCodeToEditor={(snippet) => {
           editorRef.current?.insertTextAtCursor(snippet);
           requestViewModeChange('editor', { immediate: true });
@@ -1986,6 +2042,8 @@ function MainIDEApp() {
         isOpen={apkModalOpen}
         onClose={() => setApkModalOpen(false)}
         pythonCode={activeFile?.content || ''}
+        terminalTheme={terminalTheme}
+        terminalFontSize={terminalFontSize}
       />
 
       {/* Sample Codes Modal */}
@@ -2011,28 +2069,31 @@ function MainIDEApp() {
         }}
       />
 
-      {/* Google Account, Drive, Notes & Web↔APK Sync Modal */}
-      <GoogleWorkspaceModal
-        isOpen={googleModalOpen}
-        onClose={() => setGoogleModalOpen(false)}
-        user={googleUser}
-        hasToken={hasGoogleToken}
+      {/* Firebase Auth & Cloud Firestore Storage Modal */}
+      <FirebaseCloudModal
+        isOpen={firebaseModalOpen}
+        onClose={() => setFirebaseModalOpen(false)}
+        user={firebaseUser}
+        initialTab={firebaseCloudTab}
         files={files}
         activeFile={activeFile}
+        engine={engine}
         syntaxTheme={syntaxTheme}
         terminalTheme={terminalTheme}
         shortcuts={shortcuts}
         keySize={keySize}
         fontSize={fontSize}
+        terminalFontSize={terminalFontSize}
         aiStatus={aiStatus}
         aiStatusTooltip={aiStatusTooltip}
-        onOpenFileFromDrive={handleOpenFileFromDrive}
-        onApplySyncedWorkspace={handleApplySyncedWorkspace}
+        onOpenProjectFromCloud={handleOpenProjectFromCloud}
+        onApplySyncedSettings={handleApplySyncedSettings}
         onInsertSnippetToEditor={(snippet) => {
           editorRef.current?.insertTextAtCursor(snippet);
           requestViewModeChange('editor', { immediate: true });
         }}
         onOpenApiKeySettings={() => setApiKeyModalOpen(true)}
+        onOpenAIAssistant={(tab) => handleOpenAIAssistant(tab || 'explain')}
         onOpenApkModal={() => setApkModalOpen(true)}
         onCheckAiStatus={handleCheckAiStatus}
         onServerUrlChanged={() => {

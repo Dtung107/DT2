@@ -7,7 +7,7 @@ export interface CodeFile {
   isModified?: boolean;
   devicePath?: string;
   nativeUri?: string;
-  sourceType?: 'local' | 'phone' | 'drive';
+  sourceType?: 'local' | 'phone' | 'cloud';
 }
 
 export interface ExecutionResult {

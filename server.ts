@@ -1580,7 +1580,7 @@ interface ApkAuthSession {
   code: string;
   state: string;
   idToken?: string;
-  accessToken: string;
+  accessToken?: string;
   email?: string;
   displayName?: string;
   photoURL?: string;
@@ -1614,8 +1614,10 @@ app.post('/api/apk-auth/handoff', (req, res) => {
   if (typeof state !== 'string' || state.trim().length < 12) {
     return res.status(400).json({ error: 'Tham số state không hợp lệ.' });
   }
-  if (typeof accessToken !== 'string' || accessToken.trim().length < 20) {
-    return res.status(400).json({ error: 'Thiếu accessToken hợp lệ từ Google.' });
+  const hasIdToken = typeof idToken === 'string' && idToken.trim().length >= 20;
+  const hasAccessToken = typeof accessToken === 'string' && accessToken.trim().length >= 20;
+  if (!hasIdToken && !hasAccessToken) {
+    return res.status(400).json({ error: 'Thiếu mã xác thực hợp lệ từ Google/Firebase.' });
   }
 
   // Remove any previous session sharing this state
@@ -1638,8 +1640,8 @@ app.post('/api/apk-auth/handoff', (req, res) => {
   const session: ApkAuthSession = {
     code,
     state: state.trim(),
-    idToken: typeof idToken === 'string' && idToken.trim() ? idToken.trim() : undefined,
-    accessToken: accessToken.trim(),
+    idToken: hasIdToken ? idToken.trim() : undefined,
+    accessToken: hasAccessToken ? accessToken.trim() : undefined,
     email: typeof email === 'string' ? email : undefined,
     displayName: typeof displayName === 'string' ? displayName : undefined,
     photoURL: typeof photoURL === 'string' ? photoURL : undefined,

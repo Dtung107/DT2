@@ -9,9 +9,8 @@ interface HeaderProps {
   onOpenAIAssistant: (tab?: 'chat' | 'debug' | 'explain') => void;
   onOpenFolderMenu: () => void;
   onClearCurrentView: () => void;
-  onOpenGoogleWorkspace?: () => void;
-  googleUser?: User | null;
-  hasGoogleToken?: boolean;
+  onOpenFirebaseCloud?: () => void;
+  firebaseUser?: User | null;
   onToggleDrawer: () => void;
   hasError: boolean;
   aiStatus?: 'online' | 'offline' | 'checking';
@@ -27,16 +26,15 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenAIAssistant,
   onOpenFolderMenu,
   onClearCurrentView,
-  onOpenGoogleWorkspace,
-  googleUser,
-  hasGoogleToken = false,
+  onOpenFirebaseCloud,
+  firebaseUser,
   onToggleDrawer,
   hasError,
   aiStatus = 'online',
   aiStatusTooltip = 'Máy chủ AI sẵn sàng',
   onCheckAiStatus,
 }) => {
-  const isGoogleConnected = !!(googleUser && hasGoogleToken);
+  const isCloudConnected = !!firebaseUser;
 
   return (
     <header className="bg-[#070b14] border-b border-cyan-950/70 pt-[env(safe-area-inset-top,0px)] px-1.5 sm:px-3 py-1.5 select-none shrink-0 relative z-30">
@@ -182,40 +180,45 @@ export const Header: React.FC<HeaderProps> = ({
             </svg>
           </button>
 
-          {/* Google Account & Drive */}
-          {onOpenGoogleWorkspace && (
+          {/* Firebase Account & Cloud Storage */}
+          {onOpenFirebaseCloud && (
             <button
-              onClick={onOpenGoogleWorkspace}
+              onClick={onOpenFirebaseCloud}
               title={
-                isGoogleConnected
-                  ? `Google: ${googleUser?.email || googleUser?.displayName}`
-                  : 'Tài khoản Google & Đồng bộ Drive'
+                isCloudConnected
+                  ? `Firebase: ${firebaseUser?.email || firebaseUser?.displayName}`
+                  : 'Tài khoản Firebase & Lưu trữ Đám mây'
               }
-              aria-label="Tài khoản Google và Drive"
+              aria-label="Tài khoản Firebase và Đám mây"
               className={`relative flex-1 sm:flex-none sm:w-12 md:w-14 h-9 sm:h-10 rounded-xl border flex items-center justify-center shadow-sm active:scale-95 transition ${
-                isGoogleConnected
+                isCloudConnected
                   ? 'bg-gradient-to-b from-[#0f2b3f] to-[#091c2b] border-emerald-400/70'
                   : 'bg-gradient-to-b from-[#131d33] to-[#0b1222] hover:from-[#1a2744] hover:to-[#101a30] border-sky-400/60'
               }`}
             >
-              {googleUser?.photoURL && isGoogleConnected ? (
+              {firebaseUser?.photoURL && isCloudConnected ? (
                 <img
-                  src={googleUser.photoURL}
-                  alt="Google"
+                  src={firebaseUser.photoURL}
+                  alt="Firebase User"
                   className="w-5.5 h-5.5 rounded-full object-cover ring-1 ring-emerald-400/80"
                   referrerPolicy="no-referrer"
                 />
+              ) : isCloudConnected ? (
+                <span className="w-5.5 h-5.5 rounded-full bg-gradient-to-br from-cyan-500 to-indigo-600 text-white text-[11px] font-extrabold flex items-center justify-center ring-1 ring-emerald-400/80">
+                  {(firebaseUser?.displayName || firebaseUser?.email || 'U').charAt(0).toUpperCase()}
+                </span>
               ) : (
-                <svg viewBox="0 0 48 48" className="w-4.5 h-4.5">
-                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
-                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
-                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
-                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                <svg viewBox="0 0 24 24" className="w-4.5 h-4.5 text-sky-300" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
                 </svg>
               )}
               <span
                 className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-[#070b14] ${
-                  isGoogleConnected ? 'bg-emerald-400' : 'bg-slate-400'
+                  isCloudConnected
+                    ? firebaseUser?.emailVerified
+                      ? 'bg-emerald-400'
+                      : 'bg-amber-400'
+                    : 'bg-slate-400'
                 }`}
               />
             </button>

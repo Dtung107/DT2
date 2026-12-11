@@ -27,16 +27,22 @@ import { checkPythonSyntaxWithPyodide } from '../services/pyodideService';
 import { downloadProjectUpdateZip } from '../utils/updateBundle';
 import { pushProjectUpdateToGitHub } from '../utils/githubUpdater';
 
+import { TerminalTheme } from '../types/theme';
+
 interface ApkBuilderModalProps {
   isOpen: boolean;
   onClose: () => void;
   pythonCode: string;
+  terminalTheme?: TerminalTheme;
+  terminalFontSize?: number;
 }
 
 export const ApkBuilderModal: React.FC<ApkBuilderModalProps> = ({
   isOpen,
   onClose,
   pythonCode,
+  terminalTheme,
+  terminalFontSize,
 }) => {
   const [config, setConfig] = useState<ApkConfig>({
     appName: 'PydroidApp',
@@ -131,7 +137,10 @@ export const ApkBuilderModal: React.FC<ApkBuilderModalProps> = ({
     setZipErrorMsg(null);
 
     try {
-      const zipBlob = await createApkZipPackage(config, pythonCode, detectedRequirements);
+      const zipBlob = await createApkZipPackage(config, pythonCode, detectedRequirements, {
+        terminalTheme,
+        terminalFontSize,
+      });
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       a.href = url;
