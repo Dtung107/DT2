@@ -32,13 +32,27 @@ jobs:
         run: |
           npm install --legacy-peer-deps
 
-      - name: 6. Xây dựng các tài nguyên ứng dụng web (npm run build)
+      - name: 6. Đảm bảo gói Pyodide WASM Offline có đủ trong public/pyodide
+        run: |
+          mkdir -p public/pyodide
+          BASE_URL="https://cdn.jsdelivr.net/pyodide/v0.26.4/full"
+          for FILE in pyodide.js pyodide.mjs pyodide-lock.json pyodide.asm.js pyodide.asm.wasm python_stdlib.zip; do
+            TARGET="public/pyodide/$FILE"
+            if [ ! -s "$TARGET" ]; then
+              echo "Downloading $FILE for offline APK runtime..."
+              curl -fsSL --retry 3 "$BASE_URL/$FILE" -o "$TARGET"
+            fi
+          done
+          ls -lh public/pyodide/
+
+      - name: 7. Xây dựng các tài nguyên ứng dụng web (npm run build)
         env:
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || '' }}
         run: |
           npm run build
+          ls -lh dist/pyodide/
 
-      - name: 7. Tích hợp và đồng bộ Capacitor Android
+      - name: 8. Tích hợp và đồng bộ Capacitor Android
         run: |
           npm install --save-dev --legacy-peer-deps @capacitor/cli@^8 @capacitor/android@^8
           if [ ! -d "android" ]; then
@@ -46,6 +60,9 @@ jobs:
           fi
           rm -rf android/app/src/main/assets/public
           npx cap sync android
+          test -s android/app/src/main/assets/public/pyodide/pyodide.asm.wasm
+          test -s android/app/src/main/assets/public/pyodide/python_stdlib.zip
+          ls -lh android/app/src/main/assets/public/pyodide/
           if [ -f "public/app-icon.jpg" ]; then
             python3 -c "import PIL" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-pil)
             python3 - << 'PYEOF'

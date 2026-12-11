@@ -1,6 +1,24 @@
 // Dedicated Web Worker for Pyodide WASM execution, IndexedDB asset caching, and non-blocking UI
 /// <reference lib="webworker" />
 
+import {
+  PYODIDE_VERSION,
+  PYODIDE_CDN_BASE,
+  PYODIDE_SCRIPT_URL,
+  PYODIDE_MJS_URL,
+  PYODIDE_ASM_JS_URL,
+  ensureTrailingSlash,
+  resolveLocalPyodideBaseUrl,
+  inferPyodideContentType,
+  mapPyodideAssetRequest,
+  isCorePyodideAssetUrl,
+  isHtmlContentType,
+  validatePyodideAssetBytes,
+  needsContentTypeRewrite,
+  fetchWithTimeout,
+  withTimeout,
+} from '../utils/pyodideAssets';
+
 interface CachedFileEntry {
   path: string;
   data: Uint8Array;
@@ -26,12 +44,9 @@ interface SavedPkgInfo {
   source: 'pyodide' | 'micropip' | 'cpython';
 }
 
-const PYODIDE_VERSION = '0.26.4';
-const PYODIDE_CDN_BASE = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
-const PYODIDE_SCRIPT_URL = `${PYODIDE_CDN_BASE}pyodide.js`;
-const PYODIDE_MJS_URL = `${PYODIDE_CDN_BASE}pyodide.mjs`;
-const PYODIDE_ASM_JS_URL = `${PYODIDE_CDN_BASE}pyodide.asm.js`;
-const PYPI_WHEEL_PREFIX = 'https://files.pythonhosted.org/packages/';
+const LOCAL_FETCH_TIMEOUT_MS = 15_000;
+const NETWORK_FETCH_TIMEOUT_MS = 18_000;
+const BOOT_WATCHDOG_TIMEOUT_MS = 35_000;
 
 const IDB_NAME = 'pydroid_pip_cache_db';
 const IDB_LEGACY_FILES_STORE = 'site_packages';
@@ -77,6 +92,9 @@ const PYODIDE_PREBUILT_PACKAGES = new Set<string>([
   'micropip',
 ]);
 
+let localPyodideBaseUrl = resolveLocalPyodideBaseUrl(
+  typeof self !== 'undefined' && self.location ? self.location.href : ''
+);
 let dbPromise: Promise<IDBDatabase> | null = null;
 let pyodideInstance: any = null;
 let pyodideInitPromise: Promise<any> | null = null;
@@ -155,21 +173,6 @@ function getPipDB(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
-function inferContentType(url: string): string {
-  const lower = url.toLowerCase().split('?')[0];
-  if (lower.endsWith('.wasm')) return 'application/wasm';
-  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'application/javascript; charset=utf-8';
-  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
-  if (lower.endsWith('.zip') || lower.endsWith('.whl')) return 'application/zip';
-  return 'application/octet-stream';
-}
-
-function isCacheablePyodideAssetUrl(url: string): boolean {
-  if (url.startsWith(PYODIDE_CDN_BASE)) return true;
-  if (url.startsWith(PYPI_WHEEL_PREFIX) && url.split('?')[0].endsWith('.whl')) return true;
-  return false;
-}
-
 function setBoundedMemoryAsset(url: string, asset: CachedCdnAsset): void {
   if (asset.size > MAX_RAM_ASSET_BYTES) return;
   const existing = memoryAssetCache.get(url);
@@ -198,7 +201,7 @@ function clearMemoryAssetCache(): void {
 
 async function getCdnAssetFromIDB(url: string): Promise<CachedCdnAsset | null> {
   const memHit = memoryAssetCache.get(url);
-  if (memHit) return memHit;
+  if (memHit && validatePyodideAssetBytes(url, memHit.data)) return memHit;
 
   try {
     const db = await getPipDB();
@@ -208,7 +211,7 @@ async function getCdnAssetFromIDB(url: string): Promise<CachedCdnAsset | null> {
       req.onsuccess = () => resolve(req.result as CachedCdnAsset | undefined);
       req.onerror = () => reject(req.error);
     });
-    if (record && record.data && record.data.byteLength > 0) {
+    if (record && record.data && record.data.byteLength > 0 && validatePyodideAssetBytes(url, record.data)) {
       if (record.size <= MAX_RAM_ASSET_BYTES) {
         setBoundedMemoryAsset(url, record);
       }
@@ -230,13 +233,7 @@ async function evictOldestCdnAssetsIfNeeded(db: IDBDatabase, bytesToFree: number
         const cursor = cursorReq.result;
         if (!cursor || freed >= bytesToFree) return;
         const entry = cursor.value as CachedCdnAsset;
-        const isCoreFile =
-          entry.url === PYODIDE_SCRIPT_URL ||
-          entry.url === PYODIDE_MJS_URL ||
-          entry.url === PYODIDE_ASM_JS_URL ||
-          entry.url.endsWith('pyodide.asm.wasm') ||
-          entry.url.endsWith('python_stdlib.zip') ||
-          entry.url.endsWith('pyodide-lock.json');
+        const isCoreFile = isCorePyodideAssetUrl(entry.url, localPyodideBaseUrl);
 
         if (!isCoreFile) {
           freed += entry.size || 0;
@@ -270,13 +267,7 @@ async function enforceCdnCacheBudget(db: IDBDatabase): Promise<void> {
         const val = cursor.value as CachedCdnAsset;
         const sz = val?.size || val?.data?.byteLength || 0;
         totalBytes += sz;
-        const isCore =
-          val.url === PYODIDE_SCRIPT_URL ||
-          val.url === PYODIDE_MJS_URL ||
-          val.url === PYODIDE_ASM_JS_URL ||
-          val.url.endsWith('pyodide.asm.wasm') ||
-          val.url.endsWith('python_stdlib.zip') ||
-          val.url.endsWith('pyodide-lock.json');
+        const isCore = isCorePyodideAssetUrl(val.url, localPyodideBaseUrl);
         entries.push({ url: val.url, size: sz, cachedAt: val.cachedAt || 0, isCore });
         cursor.continue();
       };
@@ -364,36 +355,87 @@ function putCdnAssetToIDB(asset: CachedCdnAsset): Promise<void> {
   return nextWrite;
 }
 
-async function fetchAndCachePyodideAsset(url: string): Promise<CachedCdnAsset | null> {
-  const cached = await getCdnAssetFromIDB(url);
-  if (cached) return cached;
-
-  const inflight = inflightAssetFetches.get(url);
-  if (inflight) return inflight;
-
-  const networkPromise = (async (): Promise<CachedCdnAsset | null> => {
+async function tryFetchLocalPyodideAsset(
+  localUrl: string,
+  cacheKeyUrl: string
+): Promise<CachedCdnAsset | null> {
+  try {
     const fetcher = originalFetchRef || self.fetch.bind(self);
-    const res = await fetcher(url);
+    const res = await fetchWithTimeout(fetcher, localUrl, undefined, LOCAL_FETCH_TIMEOUT_MS);
     if (!res.ok) return null;
+    if (isHtmlContentType(res.headers.get('content-type'))) return null;
 
     const buffer = await res.arrayBuffer();
-    const contentType = res.headers.get('content-type') || inferContentType(url);
-    const asset: CachedCdnAsset = {
-      url,
+    if (!validatePyodideAssetBytes(localUrl, buffer)) return null;
+
+    return {
+      url: cacheKeyUrl,
       data: buffer,
-      contentType,
+      contentType: inferPyodideContentType(localUrl),
       size: buffer.byteLength,
       cachedAt: Date.now(),
     };
-    void putCdnAssetToIDB(asset);
-    return asset;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAndCachePyodideAsset(
+  url: string
+): Promise<{ asset: CachedCdnAsset; fromLocal: boolean } | null> {
+  const mapped = mapPyodideAssetRequest(url, localPyodideBaseUrl);
+  const cacheKeyUrl = mapped?.cacheKeyUrl || url;
+
+  if (mapped?.localUrl) {
+    const localHit = await tryFetchLocalPyodideAsset(mapped.localUrl, cacheKeyUrl);
+    if (localHit) {
+      return { asset: localHit, fromLocal: true };
+    }
+  }
+
+  const cached = await getCdnAssetFromIDB(cacheKeyUrl);
+  if (cached) {
+    return { asset: cached, fromLocal: false };
+  }
+
+  const networkUrl = mapped?.cdnUrl || url;
+  const inflight = inflightAssetFetches.get(cacheKeyUrl);
+  if (inflight) {
+    const res = await inflight;
+    return res ? { asset: res, fromLocal: false } : null;
+  }
+
+  const networkPromise = (async (): Promise<CachedCdnAsset | null> => {
+    try {
+      const fetcher = originalFetchRef || self.fetch.bind(self);
+      const res = await fetchWithTimeout(fetcher, networkUrl, undefined, NETWORK_FETCH_TIMEOUT_MS);
+      if (!res.ok) return null;
+      if (isHtmlContentType(res.headers.get('content-type'))) return null;
+
+      const buffer = await res.arrayBuffer();
+      if (!validatePyodideAssetBytes(networkUrl, buffer)) return null;
+
+      const contentType = inferPyodideContentType(networkUrl);
+      const asset: CachedCdnAsset = {
+        url: cacheKeyUrl,
+        data: buffer,
+        contentType,
+        size: buffer.byteLength,
+        cachedAt: Date.now(),
+      };
+      void putCdnAssetToIDB(asset);
+      return asset;
+    } catch {
+      return null;
+    }
   })();
 
-  inflightAssetFetches.set(url, networkPromise);
+  inflightAssetFetches.set(cacheKeyUrl, networkPromise);
   try {
-    return await networkPromise;
+    const asset = await networkPromise;
+    return asset ? { asset, fromLocal: false } : null;
   } finally {
-    inflightAssetFetches.delete(url);
+    inflightAssetFetches.delete(cacheKeyUrl);
   }
 }
 
@@ -419,44 +461,89 @@ function installWorkerFetchCache(): void {
       const url =
         typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 
-      if (method !== 'GET' || !isCacheablePyodideAssetUrl(url)) {
+      const mapped = method === 'GET' ? mapPyodideAssetRequest(url, localPyodideBaseUrl) : null;
+      if (!mapped) {
         return baseFetch(input, init);
       }
 
-      try {
-        const cached = await getCdnAssetFromIDB(url);
-        if (cached) {
-          return new Response(cached.data, {
+      // 1. Prefer bundled local APK/web assets for core runtime or local requests (zero network, MIME-normalized)
+      if (mapped.localUrl && (mapped.source === 'local' || mapped.isCore)) {
+        try {
+          const localRes = await fetchWithTimeout(
+            baseFetch,
+            mapped.localUrl,
+            mapped.source === 'local' ? init : undefined,
+            LOCAL_FETCH_TIMEOUT_MS
+          );
+          const actualMime = localRes.headers.get('content-type');
+          if (localRes.ok && !isHtmlContentType(actualMime)) {
+            if (!needsContentTypeRewrite(mapped.localUrl, actualMime)) {
+              return localRes;
+            }
+            const buf = await localRes.arrayBuffer();
+            if (validatePyodideAssetBytes(mapped.localUrl, buf)) {
+              return new Response(buf, {
+                status: 200,
+                statusText: 'OK',
+                headers: {
+                  'Content-Type': inferPyodideContentType(mapped.localUrl),
+                },
+              });
+            }
+          }
+        } catch {
+          // Fall through to IndexedDB / CDN fallback if local asset is missing or invalid
+        }
+      }
+
+      // 2. Check IndexedDB cache (cached wheels / fallback CDN assets)
+      const cached = await getCdnAssetFromIDB(mapped.cacheKeyUrl);
+      if (cached) {
+        return new Response(cached.data, {
+          status: 200,
+          statusText: 'OK',
+          headers: {
+            'Content-Type': inferPyodideContentType(url),
+            'X-Pydroid-Cache': 'HIT',
+          },
+        });
+      }
+
+      const inflight = inflightAssetFetches.get(mapped.cacheKeyUrl);
+      if (inflight) {
+        const asset = await inflight;
+        if (asset) {
+          return new Response(asset.data, {
             status: 200,
             statusText: 'OK',
             headers: {
-              'Content-Type': cached.contentType || inferContentType(url),
-              'X-Pydroid-Cache': 'HIT',
+              'Content-Type': inferPyodideContentType(url),
             },
           });
         }
+      }
 
-        const inflight = inflightAssetFetches.get(url);
-        if (inflight) {
-          const asset = await inflight;
-          if (asset) {
-            return new Response(asset.data, {
-              status: 200,
-              statusText: 'OK',
-              headers: {
-                'Content-Type': asset.contentType || inferContentType(url),
-              },
-            });
-          }
+      // 3. Fallback to CDN with timeout (never hangs in Airplane Mode)
+      if (mapped.cdnUrl) {
+        const netRes = await fetchWithTimeout(
+          baseFetch,
+          mapped.cdnUrl,
+          mapped.source === 'cdn' ? init : undefined,
+          NETWORK_FETCH_TIMEOUT_MS
+        );
+        if (!netRes.ok) return netRes;
+        if (isHtmlContentType(netRes.headers.get('content-type'))) {
+          return new Response('Invalid HTML fallback for Pyodide asset', { status: 404 });
         }
 
-        const res = await baseFetch(input, init);
-        if (!res.ok) return res;
+        const buffer = await netRes.arrayBuffer();
+        if (!validatePyodideAssetBytes(mapped.cdnUrl, buffer)) {
+          return new Response('Corrupted Pyodide asset payload', { status: 502 });
+        }
 
-        const contentType = res.headers.get('content-type') || inferContentType(url);
-        const buffer = await res.arrayBuffer();
+        const contentType = inferPyodideContentType(mapped.cdnUrl);
         const asset: CachedCdnAsset = {
-          url,
+          url: mapped.cacheKeyUrl,
           data: buffer,
           contentType,
           size: buffer.byteLength,
@@ -465,15 +552,15 @@ function installWorkerFetchCache(): void {
         void putCdnAssetToIDB(asset);
 
         return new Response(buffer, {
-          status: res.status,
-          statusText: res.statusText,
+          status: 200,
+          statusText: 'OK',
           headers: {
             'Content-Type': contentType,
           },
         });
-      } catch {
-        return baseFetch(input, init);
       }
+
+      return baseFetch(input, init);
     };
 
     const ownDesc = Object.getOwnPropertyDescriptor(self, 'fetch');
@@ -1045,69 +1132,96 @@ function normalizeModuleWorkerImportScripts(): void {
   }
 }
 
-async function loadPyodideScriptInWorker(): Promise<void> {
-  normalizeModuleWorkerImportScripts();
-
-  if (typeof (self as any).loadPyodide !== 'function') {
-    // 1. Prefer IndexedDB-cached pyodide.mjs loaded as ES Module (zero importScripts, offline-ready)
+async function evalScriptAssetInWorker(
+  asset: CachedCdnAsset,
+  mode: 'mjs' | 'classic'
+): Promise<void> {
+  if (mode === 'mjs') {
+    const blobUrl = URL.createObjectURL(
+      new Blob([asset.data], { type: 'application/javascript' })
+    );
     try {
-      const mjsAsset = await fetchAndCachePyodideAsset(PYODIDE_MJS_URL);
-      if (mjsAsset && mjsAsset.data.byteLength > 0) {
-        const blobUrl = URL.createObjectURL(
-          new Blob([mjsAsset.data], { type: 'application/javascript' })
-        );
-        try {
-          const pyodideMjs = await import(/* @vite-ignore */ blobUrl);
-          if (typeof pyodideMjs?.loadPyodide === 'function') {
-            (self as any).loadPyodide = pyodideMjs.loadPyodide;
-          }
-        } finally {
-          URL.revokeObjectURL(blobUrl);
-        }
+      const mod = await import(/* @vite-ignore */ blobUrl);
+      if (typeof mod?.loadPyodide === 'function') {
+        (self as any).loadPyodide = mod.loadPyodide;
       }
-    } catch {}
-  }
-
-  // 2. Fallback to direct CDN ES module import of pyodide.mjs
-  if (typeof (self as any).loadPyodide !== 'function') {
-    try {
-      const pyodideMjs = await import(/* @vite-ignore */ PYODIDE_MJS_URL);
-      if (typeof pyodideMjs?.loadPyodide === 'function') {
-        (self as any).loadPyodide = pyodideMjs.loadPyodide;
-      }
-    } catch {}
-  }
-
-  // 3. Fallback to pyodide.js evaluated via global indirect eval (never calls importScripts)
-  if (typeof (self as any).loadPyodide !== 'function') {
-    try {
-      const jsAsset = await fetchAndCachePyodideAsset(PYODIDE_SCRIPT_URL);
-      if (jsAsset && jsAsset.data.byteLength > 0) {
-        const scriptText = new TextDecoder().decode(jsAsset.data);
-        (0, eval)(scriptText);
-      }
-    } catch {}
-  }
-
-  if (typeof (self as any).loadPyodide !== 'function') {
-    const fetcher = originalFetchRef || self.fetch.bind(self);
-    const res = await fetcher(PYODIDE_SCRIPT_URL);
-    if (res.ok) {
-      const scriptText = await res.text();
-      (0, eval)(scriptText);
+      return;
+    } finally {
+      URL.revokeObjectURL(blobUrl);
     }
   }
 
-  // Preload pyodide.asm.js from IndexedDB / fetch so Pyodide skips internal loadScript(pyodide.asm.js)
-  if (typeof (self as any)._createPyodideModule !== 'function') {
+  const blobUrl = URL.createObjectURL(
+    new Blob([asset.data], { type: 'application/javascript' })
+  );
+  try {
+    await import(/* @vite-ignore */ blobUrl);
+  } catch {
+    const text = new TextDecoder().decode(asset.data);
+    (0, eval)(text);
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
+async function loadPyodideScriptInWorker(): Promise<{ indexURL: string }> {
+  normalizeModuleWorkerImportScripts();
+  let useLocalIndex = false;
+
+  if (typeof (self as any).loadPyodide !== 'function') {
+    // 1. Prefer bundled local pyodide.mjs / pyodide.js (offline APK) -> IDB -> CDN
     try {
-      const asmAsset = await fetchAndCachePyodideAsset(PYODIDE_ASM_JS_URL);
-      if (asmAsset && asmAsset.data.byteLength > 0) {
-        const asmText = new TextDecoder().decode(asmAsset.data);
-        (0, eval)(asmText);
+      const mjsRes = await fetchAndCachePyodideAsset(
+        localPyodideBaseUrl ? `${localPyodideBaseUrl}pyodide.mjs` : PYODIDE_MJS_URL
+      );
+      if (mjsRes && mjsRes.asset.data.byteLength > 0) {
+        await evalScriptAssetInWorker(mjsRes.asset, 'mjs');
+        if (mjsRes.fromLocal) useLocalIndex = true;
+      }
+    } catch {}
+  } else if (localPyodideBaseUrl) {
+    // Verify local lockfile presence if loadPyodide was already defined
+    const lockProbe = await tryFetchLocalPyodideAsset(
+      `${localPyodideBaseUrl}pyodide-lock.json`,
+      `${PYODIDE_CDN_BASE}pyodide-lock.json`
+    );
+    if (lockProbe) useLocalIndex = true;
+  }
+
+  if (typeof (self as any).loadPyodide !== 'function') {
+    try {
+      const jsRes = await fetchAndCachePyodideAsset(
+        localPyodideBaseUrl ? `${localPyodideBaseUrl}pyodide.js` : PYODIDE_SCRIPT_URL
+      );
+      if (jsRes && jsRes.asset.data.byteLength > 0) {
+        await evalScriptAssetInWorker(jsRes.asset, 'classic');
+        if (typeof (self as any).loadPyodide !== 'function') {
+          (0, eval)(new TextDecoder().decode(jsRes.asset.data));
+        }
+        if (jsRes.fromLocal) useLocalIndex = true;
       }
     } catch {}
   }
+
+  // Preload pyodide.asm.js from local APK / IndexedDB so Pyodide skips internal loadScript()
+  if (typeof (self as any)._createPyodideModule !== 'function') {
+    try {
+      const asmRes = await fetchAndCachePyodideAsset(
+        localPyodideBaseUrl ? `${localPyodideBaseUrl}pyodide.asm.js` : PYODIDE_ASM_JS_URL
+      );
+      if (asmRes && asmRes.asset.data.byteLength > 0) {
+        await evalScriptAssetInWorker(asmRes.asset, 'classic');
+        if (typeof (self as any)._createPyodideModule !== 'function') {
+          (0, eval)(new TextDecoder().decode(asmRes.asset.data));
+        }
+        if (asmRes.fromLocal) useLocalIndex = true;
+      }
+    } catch {}
+  }
+
+  return {
+    indexURL: useLocalIndex && localPyodideBaseUrl ? localPyodideBaseUrl : PYODIDE_CDN_BASE,
+  };
 }
 
 function isPyodidePackageLoaded(pyodide: any, pkgName: string): boolean {
@@ -1133,44 +1247,53 @@ async function ensurePyodideReady(
     return pyodideInitPromise;
   }
 
+  self.postMessage({ type: 'warmState', state: 'warming' });
+
   pyodideInitPromise = (async () => {
     try {
-      onStatus?.('Đang nạp nhân Python 3.12 WebAssembly...');
-      await loadPyodideScriptInWorker();
+      const bootTask = (async () => {
+        onStatus?.('Đang nạp nhân Python 3.12 WebAssembly...');
+        const { indexURL } = await loadPyodideScriptInWorker();
 
-      onStatus?.('Khởi tạo môi trường Python 3.12...');
-      const loader = (self as any).loadPyodide;
-      if (typeof loader !== 'function') {
-        throw new Error('Không thể nạp loadPyodide trong Worker.');
-      }
+        onStatus?.('Khởi tạo môi trường Python 3.12...');
+        const loader = (self as any).loadPyodide;
+        if (typeof loader !== 'function') {
+          throw new Error('Không thể nạp Pyodide WASM offline hoặc từ CDN.');
+        }
 
-      const pyodide = await loader({ indexURL: PYODIDE_CDN_BASE });
+        const pyodide = await loader({ indexURL });
 
-      if (!sitePackagesRestored) {
-        sitePackagesRestored = true;
-        try {
-          const preloaded = await preloadCachedPackagesFromIDB();
-          writeCachedPackagesToPyodideFS(pyodide, preloaded);
-        } catch {}
-      }
+        if (!sitePackagesRestored) {
+          sitePackagesRestored = true;
+          try {
+            const preloaded = await preloadCachedPackagesFromIDB();
+            writeCachedPackagesToPyodideFS(pyodide, preloaded);
+          } catch {}
+        }
 
-      if (!runtimeBootstrapped) {
-        await pyodide.runPythonAsync(CORE_BOOTSTRAP_SCRIPT);
-        cachedPyFns = {
-          runSync: pyodide.globals.get('_pydroid_run_sync'),
-          prepareAsync: pyodide.globals.get('_pydroid_prepare_io'),
-          finishAsync: pyodide.globals.get('_pydroid_finish_async'),
-          transformSleep: pyodide.globals.get('_pydroid_transform_sleep'),
-          flushIo: pyodide.globals.get('_pydroid_flush_io'),
-          getIoState: pyodide.globals.get('_pydroid_get_io_state'),
-        };
-        runtimeBootstrapped = true;
-      }
+        if (!runtimeBootstrapped) {
+          await pyodide.runPythonAsync(CORE_BOOTSTRAP_SCRIPT);
+          cachedPyFns = {
+            runSync: pyodide.globals.get('_pydroid_run_sync'),
+            prepareAsync: pyodide.globals.get('_pydroid_prepare_io'),
+            finishAsync: pyodide.globals.get('_pydroid_finish_async'),
+            transformSleep: pyodide.globals.get('_pydroid_transform_sleep'),
+            flushIo: pyodide.globals.get('_pydroid_flush_io'),
+            getIoState: pyodide.globals.get('_pydroid_get_io_state'),
+          };
+          runtimeBootstrapped = true;
+        }
+
+        return pyodide;
+      })();
+
+      const pyodide = await withTimeout(
+        bootTask,
+        BOOT_WATCHDOG_TIMEOUT_MS,
+        'Quá thời gian khởi động Pyodide WASM. Vui lòng thử lại.'
+      );
 
       pyodideInstance = pyodide;
-
-      // Do NOT eagerly load heavy prebuilt packages (numpy/pandas/scipy/matplotlib) into WASM RAM at boot;
-      // ensureCodePackagesReady loads them on-demand from IndexedDB cache as soon as code imports them.
       self.postMessage({ type: 'warmState', state: 'ready' });
 
       // Lazily enforce IndexedDB cache quota shortly after boot so prolonged sessions never bloat storage
@@ -1181,6 +1304,9 @@ async function ensurePyodideReady(
       return pyodide;
     } catch (err) {
       pyodideInitPromise = null;
+      pyodideInstance = null;
+      runtimeBootstrapped = false;
+      cachedPyFns = null;
       self.postMessage({ type: 'warmState', state: 'error' });
       throw err;
     }
@@ -1416,6 +1542,10 @@ function collectWorkerMemoryStats() {
 self.onmessage = async (ev: MessageEvent) => {
   const msg = ev.data || {};
   const { reqId, type } = msg;
+
+  if (typeof msg.localPyodideBaseUrl === 'string' && msg.localPyodideBaseUrl.trim()) {
+    localPyodideBaseUrl = ensureTrailingSlash(msg.localPyodideBaseUrl.trim());
+  }
 
   if (type === 'init') {
     try {

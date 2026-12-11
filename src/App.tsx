@@ -730,7 +730,13 @@ function MainIDEApp() {
   }, [pipModalOpen, engine]);
 
   const handleChangeEngine = (nextEngine: EngineType) => {
-    if (nextEngine === engine) return;
+    if (nextEngine === engine) {
+      if (nextEngine === 'pyodide' && (pyodideWarmState === 'error' || pyodideWarmState === 'idle')) {
+        prewarmPyodide(activeFileContentRef.current || DEFAULT_MAIN_PY, { force: true });
+        showToast('Đang khởi động lại Pyodide WASM offline...');
+      }
+      return;
+    }
     markUserEngineSwitch();
     setEngine(nextEngine);
 

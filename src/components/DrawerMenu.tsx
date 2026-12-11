@@ -546,7 +546,7 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
               <div className="text-[10.5px] font-bold text-cyan-300/80 uppercase tracking-wider px-1.5 mb-1.5 flex items-center justify-between">
                 <span>Động Cơ Chạy Python</span>
                 <span className="text-[10px] text-amber-400 font-bold">
-                  {engine === 'pyodide' ? 'Python 3.11 • Offline' : 'CPython 3.10 • Server'}
+                  {engine === 'pyodide' ? 'Python 3.12 • Offline' : 'CPython 3.10 • Server'}
                 </span>
               </div>
 
@@ -597,6 +597,8 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
                               ? 'text-emerald-300'
                               : pyodideWarmState === 'warming'
                               ? 'text-amber-300'
+                              : pyodideWarmState === 'error'
+                              ? 'text-rose-300'
                               : 'text-slate-400'
                           }
                         >
@@ -605,7 +607,7 @@ export const DrawerMenu: React.FC<DrawerMenuProps> = ({
                             : pyodideWarmState === 'warming'
                             ? 'Đang khởi động...'
                             : pyodideWarmState === 'error'
-                            ? 'Cần mạng lần đầu'
+                            ? 'Lỗi nạp (chạm thử lại)'
                             : 'Chưa nạp'}
                         </span>
                       </div>
